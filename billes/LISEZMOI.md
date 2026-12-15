@@ -11,7 +11,9 @@ Seul Python 3.5 ou plus récent est nécessaire (aucune installation).
 - **billes.py**: the same program in readable form (web page and AI
   mini manual included at the end of the file, section 5).
 - **decoder.py** : pour LIRE le code avant de lancer quoi que ce soit.
-  `python decoder.py script.py` écrit `script_lisible.py`, sans rien lancer.
+  `python decoder.py script.py` écrit, sans rien lancer : `script_lisible.py`
+  (programme complet), `script_page.html` (la page seule) et
+  `script_manuel.md` (le mini manuel de l'IA).
   Lui aussi sans indentation (copier-coller possible).
 - **fabriquer_copier_coller.py**: regenerates `billes_copier_coller.py` after
   a change to `billes.py`.

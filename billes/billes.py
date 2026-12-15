@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 # =====================================================================
-#  billes.py v3.8 - Billes sur un profil de revolution compose :
+#  billes.py v3.9 - Billes sur un profil de revolution compose :
 #  cylindres, arcs (rayon de courbure), zones plates, cones enchaines.
 #  Placement manuel ou optimise (maximum de billes), export .pts Creo.
 #  100 % bibliotheque standard Python 3.6+ : aucune dependance.
@@ -24,7 +24,7 @@ ICI = os.path.dirname(os.path.abspath(__file__))
 DOSSIER = os.path.join(ICI, 'export_billes')       # fichiers exportes
 GUIDE = os.path.join(ICI, 'ASSISTANT_IA.md')       # manuel perso (option)
 E = 1e-6                                 # tolerance numerique
-VERSION = '3.8'                          # doit valoir celle de la page
+VERSION = '3.9'                          # doit valoir celle de la page
 MAXB = 150000                            # plafond de billes calculees
 ETAT = {'n': 0}                          # numero du dernier calcul demande
 
@@ -1224,6 +1224,9 @@ input.faux{color:var(--rouge);font-weight:600}
   margin-bottom:6px;font-size:13.5px}
 .ajout:hover{border-color:var(--prusse);color:var(--prusse)}
 .vide-liste{padding:12px;color:var(--gris);font-size:13px;text-align:center}
+details.repli{margin-top:20px}
+details.repli summary{cursor:pointer;font-size:13.5px;font-weight:600;
+  color:var(--prusse);margin-bottom:6px}
 .creo{border:1px solid var(--trait);border-radius:4px;background:var(--blanc);
   padding:8px 9px 9px;margin-bottom:6px}
 .creo .det{margin:6px 0 0;padding-top:0;border-top:0}
@@ -1344,14 +1347,22 @@ main{display:grid;height:100vh;min-height:0;padding:10px;gap:10px;
     <button type="button" role="tab" id="o-retraits"
       aria-controls="v-retraits" aria-selected="false">Retraits<span
       class="nb" id="nb-retraits" hidden></span></button>
-    <button type="button" role="tab" id="o-calc" aria-controls="v-calc"
-      aria-selected="false">Calcul</button>
+    <button type="button" role="tab" id="o-export" aria-controls="v-export"
+      aria-selected="false">Export</button>
     <button type="button" role="tab" id="o-ia" aria-controls="v-ia"
       aria-selected="false">IA</button>
   </div>
 
   <!-- ===== Pièce : le profil se lit de bas en haut, comme la pièce ===== -->
   <section class="volet" id="v-piece" role="tabpanel" aria-labelledby="o-piece">
+    <h3>Où vont les billes ?<button type="button" class="info" data-info="side">i</button></h3>
+    <div class="seg large" role="radiogroup" aria-label="Côté des billes">
+      <label><input type="radio" name="side" value="ext" checked>
+        <span>Sur l'extérieur</span></label>
+      <label><input type="radio" name="side" value="int">
+        <span>Dans un alésage</span></label>
+    </div>
+
     <h3>Ajout rapide depuis Creo<button type="button" class="info" data-info="creo">i</button></h3>
     <div id="creo" class="creo">
       <div class="seg large" role="radiogroup" aria-label="Type de surface">
@@ -1393,25 +1404,16 @@ main{display:grid;height:100vh;min-height:0;padding:10px;gap:10px;
     </details>
   </section>
 
-  <!-- ===== Billes : taille, placement, export ===== -->
+  <!-- ===== Billes : la bille, le placement, le secteur ===== -->
   <section class="volet" id="v-billes" role="tabpanel" aria-labelledby="o-billes"
     hidden>
-    <h3>Billes</h3>
+    <h3>La bille</h3>
     <div class="ligne"><span class="lib"><label for="p-d">Diamètre (Ø) de la bille</label><button type="button" class="info" data-info="d">i</button></span><span class="in"><input id="p-d" type="text" inputmode="decimal" autocomplete="off"
       step="any" name="d" value="6"><i>mm</i></span></div>
     <div class="ligne"><span class="lib"><label for="p-rb">soit un rayon de</label><button type="button" class="info" data-info="rb">i</button></span><span class="in"><input id="p-rb"
       type="text" inputmode="decimal" autocomplete="off" value="3"><i>mm</i></span></div>
     <div class="ligne"><span class="lib"><label for="p-p">Enfoncement en rainure</label><button type="button" class="info" data-info="p">i</button></span><span class="in"><input id="p-p"
       type="text" inputmode="decimal" autocomplete="off" step="any" name="p" value="0"><i>mm</i></span></div>
-    <div class="ligne"><span class="lib">Côté<button type="button" class="info" data-info="side">i</button></span>
-      <div class="seg" role="radiogroup" aria-label="Côté des billes">
-        <label><input type="radio" name="side" value="ext" checked>
-          <span>Extérieur</span></label>
-        <label><input type="radio" name="side" value="int">
-          <span>Alésage</span></label>
-      </div>
-    </div>
-
     <h3>Placement<button type="button" class="info" data-info="mode">i</button></h3>
     <div class="seg large" role="radiogroup" aria-label="Mode de placement">
       <label><input type="radio" name="mode" value="man" checked>
@@ -1429,6 +1431,7 @@ main{display:grid;height:100vh;min-height:0;padding:10px;gap:10px;
       type="text" inputmode="decimal" autocomplete="off" step="any" name="pt" value="8"><i>mm</i></span></div>
     <div class="ligne sansopt"><span class="lib"><label for="p-q">Rangées en quinconce</label><button type="button" class="info" data-info="q">i</button></span><input id="p-q" type="checkbox"
       class="inter" name="q"></div>
+    <h3>Sur le tour<button type="button" class="info" data-info="tour">i</button></h3>
     <div class="ligne"><span class="lib"><label for="p-a0">Angle de départ</label><button type="button" class="info" data-info="a0">i</button></span><span class="in"><input id="p-a0" type="text" inputmode="decimal" autocomplete="off"
       step="any" name="a0" value="0"><i>°</i></span></div>
     <div class="ligne"><span class="lib"><label for="p-span">Secteur couvert</label><button type="button" class="info" data-info="span">i</button></span><span class="in"><input id="p-span" type="text" inputmode="decimal" autocomplete="off"
@@ -1437,7 +1440,29 @@ main{display:grid;height:100vh;min-height:0;padding:10px;gap:10px;
       tenant et choisit lui-même les rangées, sans chevauchement ni bille
       dans la matière. Les retraits s'appliquent ensuite.</p>
 
-    <h3>Export Creo<button type="button" class="info" data-info="exportc">i</button></h3>
+
+    <details class="repli sansopt" id="aide-man">
+      <summary>Aide au réglage (mode manuel)<button type="button" class="info" data-info="calc">i</button></summary>
+      <p class="aide">Calculée avec le diamètre de la bille ci-dessus, sur
+        le rayon des centres d'une rangée. Sert à choisir l'espacement des
+        rangées et le nombre de billes par rangée des formes.</p>
+      <div id="calc">
+        <div class="ligne"><span class="lib"><label for="c-R">Rayon des centres</label><button type="button" class="info" data-info="c_R">i</button></span><span class="in"><input
+          type="text" inputmode="decimal" autocomplete="off" id="c-R"><i>mm</i></span></div>
+        <div class="ligne"><span class="lib"><label for="c-j">Jeu visé entre billes</label></span><span class="in"><input
+          type="text" inputmode="decimal" autocomplete="off" id="c-j" value="0"><i>mm</i></span></div>
+        <div class="ligne"><span class="lib"><label for="c-N">Billes par rangée</label><button type="button" class="info" data-info="c_N">i</button></span><span class="in"><input
+          type="text" inputmode="decimal" autocomplete="off" id="c-N" placeholder="maxi"></span></div>
+      </div>
+      <p class="err" id="c-err"></p>
+      <table class="res" id="c-res"></table>
+    </details>
+  </section>
+
+  <!-- ===== Export : fichier .pts pour Creo ===== -->
+  <section class="volet" id="v-export" role="tabpanel" aria-labelledby="o-export"
+    hidden>
+    <h3>Fichier pour Creo<button type="button" class="info" data-info="exportc">i</button></h3>
     <div class="ligne"><span class="lib">Axe de la pièce<button type="button" class="info" data-info="axe">i</button></span>
       <div class="seg" role="radiogroup" aria-label="Axe de la pièce">
         <label><input type="radio" name="axe" value="Z" checked>
@@ -1458,6 +1483,11 @@ main{display:grid;height:100vh;min-height:0;padding:10px;gap:10px;
       value="billes"><i>.pts</i></span></div>
     <p class="aide">Dans Creo : Point, Offset Coordinate System, choisir le
       repère, puis Import du fichier .pts.</p>
+    <h3>Vérifier dans Creo<button type="button" class="info" data-info="verif">i</button></h3>
+    <p class="aide">Les deux chiffres à comparer sont affichés en haut de
+      la page après chaque calcul : le rayon des centres (distance entre
+      l'axe et un point importé) et la distance mini entre deux centres
+      (elle doit dépasser le diamètre de ta sphère Creo).</p>
   </section>
 
   <!-- ===== Retraits : nervures et règles ===== -->
@@ -1479,29 +1509,6 @@ main{display:grid;height:100vh;min-height:0;padding:10px;gap:10px;
       remplit toutes les conditions de la ligne. Cliquer sur un code
       l'insère.</p>
     <dl class="syntaxe" id="syntaxe"></dl>
-  </section>
-
-  <!-- ===== Calcul : billes qui se touchent ===== -->
-  <section class="volet" id="v-calc" role="tabpanel" aria-labelledby="o-calc"
-    hidden>
-    <h3>Billes qui se touchent<button type="button" class="info" data-info="calc">i</button></h3>
-    <div id="calc">
-      <label class="ligne">Diamètre des billes<span class="in"><input
-        type="text" inputmode="decimal" autocomplete="off" step="any" id="c-d" value="6"><i>mm</i></span></label>
-      <div class="ligne"><span class="lib"><label for="c-R">Rayon des centres</label><button type="button" class="info" data-info="c_R">i</button></span><span class="in"><input
-        type="text" inputmode="decimal" autocomplete="off" step="any" id="c-R" value="53"><i>mm</i></span></div>
-      <label class="ligne">Jeu entre billes<span class="in"><input
-        type="text" inputmode="decimal" autocomplete="off" step="any" min="0" id="c-j" value="0"><i>mm</i></span>
-        </label>
-      <div class="ligne"><span class="lib"><label for="c-N">Billes par rangée</label><button type="button" class="info" data-info="c_N">i</button></span><span class="in"><input
-        type="text" inputmode="decimal" autocomplete="off" step="1" min="0" id="c-N" placeholder="maxi"></span>
-        </div>
-    </div>
-    <p class="aide"><button type="button" class="lien" id="c-piece">
-      Reprendre les valeurs de la pièce</button> (diamètre, jeu et rayon
-      des centres de la première rangée).</p>
-    <p class="err" id="c-err"></p>
-    <table class="res" id="c-res"></table>
   </section>
 
   <!-- ===== IA : assistant interne ===== -->
@@ -1530,6 +1537,12 @@ main{display:grid;height:100vh;min-height:0;padding:10px;gap:10px;
         l'assistant</button>
       <button type="button" class="btn" id="ia-copier">Copier
         seulement</button>
+    </div>
+    <div class="boutons">
+      <button type="button" class="btn" id="ia-dl-msg">Télécharger le
+        message</button>
+      <button type="button" class="btn" id="ia-dl-man">Télécharger le mini
+        manuel</button>
     </div>
     <p class="aide" id="ia-msg" role="status"></p>
     <p class="aide">L'assistant reçoit le mini manuel de l'outil, le bilan,
@@ -1576,8 +1589,8 @@ main{display:grid;height:100vh;min-height:0;padding:10px;gap:10px;
 
   <section class="panneau">
     <header><h2>Vue 3D<button type="button" class="info" data-info="v_3d">i</button></h2>
-      <small>glisser pour tourner, molette pour zoomer,
-        double-clic pour recentrer</small></header>
+      <small>glisser pour tourner, molette pour zoomer, clic sur une bille
+        pour l'enlever ou la remettre, double-clic pour recentrer</small></header>
     <div class="corps"><canvas id="v3"></canvas></div>
   </section>
 
@@ -1694,7 +1707,7 @@ let SG = [
 ].map(g => ({inc: '', cut: '', cv: '', ...g}));
 let NV = [];                           // nervures
 let man = new Set(), B = [], Q = {}, LIGNES = [], tm, seq = 0, uid = 0;
-let HIT_CP = [], HIT_DEV = [], vue = {yaw: .6, pit: -.45, zoom: 1}, drag;
+let HIT_CP = [], HIT_DEV = [], HIT_3D = [], bouge = 0, vue = {yaw: .6, pit: -.45, zoom: 1}, drag;
 
 /* ---------- explications « i » ---------- */
 const INFOS = {
@@ -1772,7 +1785,7 @@ pièce (rainure, logement), en mm. 0 = bille simplement posée et tangente.
 Dans Creo, une sphère exactement tangente à la pièce peut refuser de se
 créer : mettre alors un petit enfoncement, par exemple 0,01.
 Le centre est alors à (diamètre/2 − enfoncement) du profil.`],
-  side: ['Côté des billes', `Extérieur : billes posées sur la surface
+  side: ['Où vont les billes', `À choisir en premier. Extérieur : billes posées sur la surface
 extérieure (arbre, bague).\nAlésage : billes posées à l'intérieur d'un
 alésage ; le centre est décalé vers l'axe.`],
   mode: ['Mode de placement', `Manuel : tu règles les rangées forme par forme
@@ -1851,13 +1864,23 @@ lignes s'additionnent.\n\nExemples : « R3-5 » enlève les rangées 3 à 5 ;
 une bille sur trois sur la forme F1 ; « Z40-999 » enlève tout ce qui est
 au-dessus de 40 mm.\n\nAttention : les numéros de rangée changent si le
 profil ou le diamètre changent ; « Z » et « F » restent valables.`],
-  calc: ['Billes qui se touchent', `Calculs pour des billes de même diamètre
-dont les centres sont sur un cercle : angle entre deux billes en contact,
-nombre maximal sur le cercle, rayon nécessaire pour N billes jointives, et
-pas mini entre deux rangées qui se touchent (alignées ou en quinconce).\n\n
-Ce calcul est indépendant de la pièce : il ne change pas le placement.`],
-  c_R: ['Rayon des centres', `Distance entre l'axe et le centre des billes,
-en mm. Pour des billes posées à l'extérieur d'un cylindre de rayon R :
+  calc: ['Aide au réglage', `Pour le mode manuel seulement (en mode
+optimisé, l'outil trouve tout seul). Avec le diamètre de la bille réglé
+plus haut et le rayon des centres d'une rangée : nombre maximal de billes
+sur la rangée, pas angulaire, jeu obtenu, et espacement mini entre deux
+rangées (alignées ou en quinconce) à reporter dans « Espacement » des
+options de chaque forme.\n\nCe calcul ne change rien à la pièce.`],
+  tour: ['Sur le tour', `Où commencent les billes sur le tour et quelle
+portion du tour elles couvrent. 360° = tour complet.`],
+  verif: ['Vérifier dans Creo', `Après l'import : mesurer la distance entre
+un point et l'axe, elle doit valoir le rayon des centres affiché (environ
+25 fois plus = mettre l'unité « pouce » ; 2 fois plus = un diamètre tapé à
+la place d'un rayon). Si les sphères se chevauchent : la distance mini
+entre centres affichée est plus petite que le diamètre de la sphère Creo
+(vérifier le diamètre de la bille).`],
+  c_R: ['Rayon des centres', `Vide = rayon des centres de la première
+rangée de la pièce (affiché en gris). Distance entre l'axe et le centre
+des billes, en mm. Pour des billes posées à l'extérieur d'un cylindre de rayon R :
 R + diamètre/2 (moins l'enfoncement).`],
   c_N: ['Billes par rangée', `Facultatif. Laisser vide pour obtenir le
 maximum. Avec une valeur, l'outil donne le rayon pour que ces billes
@@ -1890,7 +1913,8 @@ forme. Survoler une bille donne sa rangée, son rayon et sa hauteur.`],
   v_3d: ['Vue 3D', `Toutes les billes gardées, colorées par forme. Les billes
 enlevées sont des petits points gris, les nervures des rubans marron.
 Glisser pour tourner, molette pour zoomer, double-clic pour revenir à la
-vue de départ.`],
+vue de départ.\n\nUn clic sur une bille l'enlève ou la remet, comme dans
+le développé (les billes enlevées sont les petits points gris).`],
   v_dev: ['Développé', `La pièce déroulée à plat : l'angle en horizontal (0 à
 360°), la position le long du profil en vertical (bas de la pièce en bas).
 Chaque bille est dessinée à sa taille réelle sur sa rangée.\n\nUn clic
@@ -2347,7 +2371,7 @@ async function calc() {
 }
 function affiche(r) {
   Q = r; B = r.billes || []; lignes(); bilan(); dessine(); crApercu();
-  syncRayon();
+  syncRayon(); contact();
 }
 function lignes() {
   const m = new Map();
@@ -2500,6 +2524,7 @@ function coupe() {
 /* ---------- vue 3D ---------- */
 function vue3d() {
   const [x, W, H] = toile('#v3');
+  HIT_3D = [];
   if (W < 40 || H < 40) return;
   if (!B.length) return vide(x, W, H);
   const d = +params().d || 1;
@@ -2542,9 +2567,11 @@ function vue3d() {
     }
     if (b[6] % 3) {
       x.arc(X, Y, 1.4, 0, 2 * Math.PI); x.fillStyle = '#B9C2CB'; x.fill();
+      HIT_3D.push([X, Y, 5, b]);
       return;
     }
     const r = Math.max(1.5, d / 2 * k);
+    HIT_3D.push([X, Y, Math.max(r, 5), b]);
     x.arc(X, Y, r, 0, 2 * Math.PI);
     x.fillStyle = zc(b[10], -16 * p / ext); x.fill();
     if (r > 3) { x.strokeStyle = zc(b[10], -14, .5); x.lineWidth = .8;
@@ -2637,33 +2664,59 @@ function bulle(e, txt) {
 }
 const ETATS = ['gardée', 'enlevée par règle', 'enlevée au clic',
                'remise au clic', 'enlevée par une nervure'];
-$('#dev').addEventListener('mousemove', e => {
-  const h = proche(HIT_DEV, e), b = h && h[3];
-  bulle(e, b && `Rangée ${b[0]}, bille ${b[1]} (F${b[10]}) : ` +
-    `${nf(b[2])}°, z = ${nf(b[4])} mm, ${ETATS[b[6]] || ''}`);
-});
-$('#dev').addEventListener('click', e => {
-  const h = proche(HIT_DEV, e);
-  if (!h) return;
-  if (h[3][6] === 4) {
+const texteBille = b => b && `Rangée ${b[0]}, bille ${b[1]} (F${b[10]}) : `
+  + `${nf(b[2])}°, z = ${nf(b[4])} mm, ${ETATS[b[6]] || ''}`;
+function basculer(b) {                  // enlever / remettre une bille
+  if (b[6] === 4) {
     toast('Cette bille est sous une nervure : modifiez ou supprimez la nervure pour la remettre.');
     return;
   }
-  const c = h[3][0] + ':' + h[3][1];
+  const c = b[0] + ':' + b[1];
   man.has(c) ? man.delete(c) : man.add(c);
   calc();
+}
+function devant(e) {                    // bille 3D visible sous la souris
+  const r = e.target.getBoundingClientRect(), px = e.clientX - r.left,
+        py = e.clientY - r.top;
+  for (let i = HIT_3D.length - 1; i >= 0; i--) {   // dessinees de l'arriere
+    const [X, Y, R, b] = HIT_3D[i];                 // vers l'avant
+    if ((X - px) ** 2 + (Y - py) ** 2 <= R * R) return b;
+  }
+  return null;
+}
+$('#dev').addEventListener('mousemove', e => {
+  const h = proche(HIT_DEV, e);
+  bulle(e, texteBille(h && h[3]));
+});
+$('#dev').addEventListener('click', e => {
+  const h = proche(HIT_DEV, e);
+  if (h) basculer(h[3]);
+});
+let clic3d = null;
+$('#v3').addEventListener('click', e => {
+  if (bouge > 4) return;                // c'etait une rotation
+  const b = devant(e);
+  if (!b) return;
+  clearTimeout(clic3d);
+  clic3d = setTimeout(() => basculer(b), 230);   // laisse passer le double-clic
+});
+$('#v3').addEventListener('mousemove', e => {
+  if (!drag) bulle(e, texteBille(devant(e)));
 });
 $('#cp').addEventListener('mousemove', e => {
   const h = proche(HIT_CP, e), L = h && h[3];
   bulle(e, L && `Rangée ${L.b[0]} (F${L.b[10]}) : r = ${nf(L.b[5])} mm,` +
     ` z = ${nf(L.b[4])} mm, ${L.g} / ${L.n} billes gardées`);
 });
-for (const c of ['#dev', '#cp']) $(c).addEventListener('mouseleave',
+for (const c of ['#dev', '#cp', '#v3']) $(c).addEventListener('mouseleave',
   () => bulle(null, ''));
-$('#v3').addEventListener('mousedown', e => drag = [e.clientX, e.clientY]);
+$('#v3').addEventListener('mousedown', e => {
+  drag = [e.clientX, e.clientY]; bouge = 0; bulle(e, '');
+});
 addEventListener('mouseup', () => drag = null);
 addEventListener('mousemove', e => {
   if (!drag) return;
+  bouge += Math.abs(e.clientX - drag[0]) + Math.abs(e.clientY - drag[1]);
   vue.yaw += (e.clientX - drag[0]) / 120;
   vue.pit = Math.max(-1.5, Math.min(1.5, vue.pit + (e.clientY - drag[1])
     / 120));
@@ -2676,6 +2729,7 @@ $('#v3').addEventListener('wheel', e => {
   vue3d();
 }, {passive: false});
 $('#v3').addEventListener('dblclick', () => {
+  clearTimeout(clic3d);
   vue = {yaw: .6, pit: -.45, zoom: 1}; vue3d();
 });
 const RO = new ResizeObserver(dessine);
@@ -2710,16 +2764,20 @@ $('aside').addEventListener('input', e => {
   if (!e.target.closest('#formes')) planifie();
 });
 
-/* ---------- calculateur de contact (calcul fait par Python) ---------- */
+/* ---------- aide au réglage (calcul fait par Python) ---------- */
 async function contact() {
   if (location.protocol === 'file:') return;
-  const v = k => valeur($('#c-' + k).value);
+  const v = k => valeur($('#c-' + k).value), p = params(), d = +p.d || 0;
+  const auto = LIGNES.length ? LIGNES[0].b[5] : (+p.r0 || 0)
+    + (d / 2 - (+p.p || 0)) * (p.side === 'int' ? -1 : 1);
+  $('#c-R').placeholder = 'auto : ' + nf(auto);
   let r;
   try {
     const resp = await fetch('/contact', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({d: v('d'), R: v('R'), j: v('j'), N: v('N')})
+      body: JSON.stringify({d, R: v('R') === '' ? auto : v('R'), j: v('j'),
+        N: v('N')})
     });
     if (!resp.ok) return;
     r = await resp.json();
@@ -2729,13 +2787,6 @@ async function contact() {
     `<tr${x == null ? ' class="alerte"' : ''}><td>${esc(t)}</td><td>${
     x == null ? '' : nf(x) + (u ? ' ' + esc(u) : '')}</td></tr>`).join('');
 }
-$('#c-piece').onclick = () => {
-  const p = params(), d = +p.d || 0, e = d / 2 - (+p.p || 0);
-  $('#c-d').value = d;
-  $('#c-j').value = p.mode === 'opt' ? +p.jeu || 0 : 0;
-  $('#c-R').value = +(+p.r0 + (p.side === 'int' ? -e : e)).toFixed(4);
-  contact();
-};
 contact();
 
 /* ---------- assistant IA interne (Open WebUI) ---------- */
@@ -2831,6 +2882,21 @@ $('#ia-envoyer').onclick = async () => {
     : 'Assistant ouvert, mais la copie a échoué : utilise « Copier '
       + 'seulement ».';
 };
+function telecharge(nom, txt) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([txt], {type: 'text/plain;charset=utf-8'}));
+  a.download = nom; document.body.appendChild(a); a.click();
+  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 2000);
+}
+$('#ia-dl-msg').onclick = async () => {
+  telecharge('message_billes.txt', await messageIA());
+  $('#ia-msg').textContent = 'Message téléchargé : joins le fichier ou '
+    + 'colle son contenu dans l\'assistant.';
+};
+$('#ia-dl-man').onclick = async () => {
+  telecharge('ASSISTANT_IA.md', await lireGuide());
+  $('#ia-msg').textContent = 'Mini manuel téléchargé.';
+};
 $('#ia-copier').onclick = async () => {
   const ok = await copier(await messageIA());
   $('#ia-msg').textContent = ok ? 'Message copié : colle-le dans '
@@ -2902,7 +2968,7 @@ $('#ia-appliquer').onclick = () => {
 };
 
 /* la page parle-t-elle à la bonne version de billes.py ? */
-const VERSION = '3.8';
+const VERSION = '3.9';
 if (location.protocol !== 'file:') Promise.race([
   fetch('/ping').then(r => r.text()),
   new Promise(ok => setTimeout(() => ok('MUET'), 5000))])
