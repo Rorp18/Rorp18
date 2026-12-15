@@ -10,6 +10,7 @@
 # Resultat, a ouvrir avec le Bloc-notes pour les lire :
 #   script_lisible.py  le programme complet (calcul + page + manuel)
 #   script_page.html   la page web seule (sections HTML, style, JavaScript)
+#   script_page3d.html la page Beta 3D seule (billes entre deux cylindres)
 #   script_manuel.md   le mini manuel envoye a l'assistant IA
 # La page seule s'ouvre aussi dans le navigateur pour la regarder, mais
 # elle ne calcule rien sans le programme Python (bandeau rouge normal).
@@ -30,6 +31,8 @@ if OK: open(BASE + '_lisible.py', 'wb').write(C); print('Programme complet : ' +
 TXT = C.decode('utf-8', 'replace')
 P = re.search(r"\nPAGE = r'''\n?(.*?)\n'''", TXT, re.S)
 if OK and P: open(BASE + '_page.html', 'w', encoding='utf-8', newline='\n').write(P.group(1) + '\n'); print('Page web seule     : ' + BASE + '_page.html')
+P3 = re.search(r"\nPAGE3D = r'''\n?(.*?)\n'''", TXT, re.S)
+if OK and P3: open(BASE + '_page3d.html', 'w', encoding='utf-8', newline='\n').write(P3.group(1) + '\n'); print('Page Beta 3D seule : ' + BASE + '_page3d.html')
 G = re.search(r"\nMANUEL = r'''\n?(.*?)\n'''", TXT, re.S)
 if OK and G: open(BASE + '_manuel.md', 'w', encoding='utf-8', newline='\n').write(G.group(1) + '\n'); print('Mini manuel IA     : ' + BASE + '_manuel.md')
 if OK: print('Rien n\'a ete lance.')

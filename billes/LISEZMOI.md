@@ -13,9 +13,13 @@ Seul Python 3.5 ou plus récent est nécessaire (aucune installation).
 - **decoder.py** : pour LIRE le code avant de lancer quoi que ce soit.
   `python decoder.py script.py` écrit, sans rien lancer : `script_lisible.py`
   (programme complet), `script_page.html` (la page seule) et
-  `script_manuel.md` (le mini manuel de l'IA).
+  `script_manuel.md` (le mini manuel de l'IA), `script_page3d.html` (page Bêta 3D).
   Lui aussi sans indentation (copier-coller possible).
 - **fabriquer_copier_coller.py**: regenerates `billes_copier_coller.py` after
   a change to `billes.py`.
+
+**Bêta 3D** (lien en haut de la page, ou adresse `/3d`) : remplit de billes,
+en plusieurs couches, le volume entre deux cylindres coaxiaux, et exporte
+le .pts. Plusieurs rangements sont essayés, le meilleur est gardé.
 
 Exported files go into the `export_billes` folder, next to the script.

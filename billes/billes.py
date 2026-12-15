@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 # =====================================================================
-#  billes.py v3.9 - Billes sur un profil de revolution compose :
+#  billes.py v4.0 - Billes sur un profil de revolution compose :
 #  cylindres, arcs (rayon de courbure), zones plates, cones enchaines.
 #  Placement manuel ou optimise (maximum de billes), export .pts Creo.
 #  100 % bibliotheque standard Python 3.6+ : aucune dependance.
@@ -24,9 +24,9 @@ ICI = os.path.dirname(os.path.abspath(__file__))
 DOSSIER = os.path.join(ICI, 'export_billes')       # fichiers exportes
 GUIDE = os.path.join(ICI, 'ASSISTANT_IA.md')       # manuel perso (option)
 E = 1e-6                                 # tolerance numerique
-VERSION = '3.9'                          # doit valoir celle de la page
+VERSION = '4.0'                          # doit valoir celle de la page
 MAXB = 150000                            # plafond de billes calculees
-ETAT = {'n': 0}                          # numero du dernier calcul demande
+ETAT = {'n': 0, 'n3d': 0}                # numero du dernier calcul demande
 
 
 class Abandon(Exception):
@@ -39,7 +39,7 @@ class Trop(Exception):
 
 def veille(P):
     """Leve Abandon si la page a demande un calcul plus recent."""
-    if P.get('_n') is not None and P['_n'] != ETAT['n']:
+    if P.get('_n') is not None and P['_n'] != ETAT[P.get('_k', 'n')]:
         raise Abandon()
 
 
@@ -785,8 +785,191 @@ def fichier_pts(res):
                    for b in res['billes'] if b[6] in (0, 3))
 
 
+# ==== SECTION 3 bis : BETA 3D, BILLES ENTRE DEUX CYLINDRES ===========
+PROGRES = {}                              # avancement du calcul 3D en cours
+
+
+def entre_cylindres(P):
+    """BETA : remplit de billes (plusieurs couches) le volume entre deux
+    cylindres coaxiaux : diametres di (0 = pas de cylindre interieur) et de,
+    hauteur h a partir de z0. Jeu jeu entre billes, jp aux parois.
+    Les billes sont rangees en anneaux reguliers (r, z, m, phase) : m billes
+    au rayon r et a la hauteur z. Deux anneaux ne se chevauchent pas si
+    ecart() >= diametre + jeu (calcul exact) : le probleme 3D devient un
+    placement d'anneaux dans la coupe (r, z). On remplit couche par couche
+    (coques cylindriques), de l'exterieur vers l'interieur puis l'inverse,
+    et on garde le meilleur. Verification 3D independante a la fin."""
+    t0 = time.time()
+    d, jeu, jp = num(P.get('d')), max(num(P.get('jeu')), 0), \
+        max(num(P.get('jp')), 0)
+    Ri, Re = sorted((abs(num(P.get('di'))) / 2, abs(num(P.get('de'))) / 2))
+    z0, H = num(P.get('z0')), num(P.get('h'))
+    if d <= 0 or Re <= 0 or H <= 0:
+        return {'err': 'Indique le Ø extérieur, la hauteur et le '
+                'diamètre des billes (plus grands que 0).'}
+    g = d + jeu
+    a = Ri + d / 2 + jp if Ri > 0 else 0.     # rayons mini / maxi des centres
+    b = Re - d / 2 - jp
+    zmin, zmax = z0 + d / 2 + jp, z0 + H - d / 2 - jp
+    if b < a - E or zmax < zmin - E:
+        return {'err': 'Les billes ne rentrent pas : espace trop petit pour '
+                'ce diamètre (et ces jeux).'}
+    vol = math.pi * (Re * Re - Ri * Ri) * H
+    if vol * 0.75 / (math.pi * d ** 3 / 6) > MAXB:
+        raise Trop()
+    PROGRES.clear()
+    essais = []
+    for nom, sens in (('couches depuis l\'ext\u00e9rieur', -1),
+                      ('couches depuis l\'int\u00e9rieur', 1)):
+        essais.append((nom, [(r * math.cos(ph + 2 * math.pi * j / m),
+                              r * math.sin(ph + 2 * math.pi * j / m), z, k)
+                             for r, z, m, ph, k in coques(a, b, zmin, zmax,
+                                                          g, sens, P)
+                             for j in range(m)]))
+    essais.append(('empilement compact', max(
+        (reseau(a, b, zmin, zmax, g, ox * g, oy * g, rot, P)
+         for ox, oy, rot in ((0, 0, 0), (.33, 0, .3), (0, .25, .7),
+                             (.5, .2, 1.1), (.15, .4, .15), (.4, .4, .5))),
+        key=len)))
+    meth, pts = max(essais, key=lambda x: len(x[1]))
+    n, dmin = contacts([p[:3] for p in pts], d)
+    N = len(pts)
+    return {'points': [[round(v, 5) for v in p[:3]] + [p[3]] for p in pts],
+            'n': N, 'couches': len({p[3] for p in pts}), 'methode': meth,
+            'chev': n, 'jeu': None if dmin is None else round(dmin - d, 4),
+            'dmin': None if dmin is None else round(dmin, 4),
+            'taux': round(100 * N * math.pi * d ** 3 / 6 / vol, 1),
+            'essais': [[nom, len(p)] for nom, p in essais],
+            'temps': round(time.time() - t0, 1),
+            'piece': [Ri, Re, z0, H], 'd': d}
+
+
+def coques(a, b, zmin, zmax, g, sens, P):
+    """Couches cylindriques successives de a vers b (sens 1) ou de b vers a (sens -1).
+    Pour chaque couche, on essaie plusieurs rayons (couche voisine plus ou
+    moins emboitee) et on garde celui qui donne le plus de billes par mm
+    d'epaisseur. Renvoie [(r, z, m, phase, n couche)]."""
+    h = g / 12                                # pas de recherche en hauteur
+    grille, tout = {}, []
+
+    def libre(r, z, m, ph, essai):
+        A, X, Z = (r, z, m, ph), int(math.floor(r / g)), \
+            int(math.floor(z / g))
+        for i in (-1, 0, 1):
+            for j in (-1, 0, 1):
+                for B in grille.get((X + i, Z + j), ()):
+                    if ecart(A, B) < g - 1e-9:
+                        return False
+        for B in reversed(essai):             # meme couche, rangees d'avant
+            if z - B[1] >= g:
+                break
+            if ecart(A, B) < g - 1e-9:
+                return False
+        return True
+
+    def phases(m, essai):
+        out = []
+        if essai:                             # quinconce avec la rangee d'avant
+            p = essai[-1]
+            out = [p[3] + math.pi / (m * p[2] // math.gcd(m, p[2])), p[3]]
+        return out + [2 * math.pi / m * q / 8 for q in range(8)]
+
+    def coque(rho, k):
+        M = 1 if rho < g / 2 else m_max(rho, g)
+        if M == 1:
+            rho = 0. if rho < g / 2 else rho
+        opts = [M] if M <= 3 else [M, M - 1]
+        essai, z = [], zmin
+        while z <= zmax + E:
+            veille(P)
+            trouve, zz = None, z
+            while zz <= zmax + E and not trouve:
+                for m in opts:
+                    for ph in phases(m, essai):
+                        if libre(rho, zz, m, ph, essai):
+                            trouve = (m, ph)
+                            break
+                    if trouve:
+                        break
+                if not trouve:
+                    zz += h
+            if not trouve:
+                break
+            if zz > z + E:                    # affinage par dichotomie
+                lo = max(z, zz - h)
+                for _ in range(10):
+                    mi = (lo + zz) / 2
+                    if libre(rho, mi, trouve[0], trouve[1], essai):
+                        zz = mi
+                    else:
+                        lo = mi
+            essai.append((rho, zz, trouve[0], trouve[1], k))
+            z = zz + h / 3
+        return essai
+    fin = a if sens < 0 else b
+    rho, k = (b if sens < 0 else a), 0
+    while True:
+        if k == 0:
+            cands = [rho]
+        else:
+            cands = [rho + sens * g * f for f in (0.8, 0.866, 0.93, 1.0)]
+            cands = [c for c in cands if a - E <= c <= b + E]
+            if abs(fin - rho) > E and fin not in cands:
+                cands.append(fin)             # couche collee a l'autre paroi
+        best = None
+        for c in cands:
+            ess = coque(c, k)
+            n = sum(x[2] for x in ess)
+            sc = n if k == 0 else n / max(abs(c - rho), g / 2)
+            if n and (best is None or sc > best[0] + E):
+                best = (sc, c, ess)
+        if not best:
+            break
+        for A in best[2]:
+            grille.setdefault((int(math.floor(A[0] / g)),
+                               int(math.floor(A[1] / g))), []).append(A)
+        tout += best[2]
+        PROGRES.update(billes=sum(x[2] for x in tout), couche=k + 1,
+                       passe=1 if sens < 0 else 2)
+        rho, k = best[1], k + 1
+        if abs(rho - fin) < E:
+            break
+    return tout
+
+
+def reseau(a, b, zmin, zmax, g, ox, oy, rot, P):
+    """Empilement compact regulier (cubique a faces centrees : plans
+    hexagonaux de pas g empiles en ABC tous les g*0.816), decale de (ox, oy)
+    et tourne de rot, limite au volume. Ideal loin des parois."""
+    dz, out, c, s = g * math.sqrt(2. / 3), [], math.cos(rot), math.sin(rot)
+    n, k, z = int(b / g) + 3, 0, zmin
+    while z <= zmax + E:
+        veille(P)
+        sx, sy = ((0, 0), (g / 2, g / (2 * math.sqrt(3))),
+                  (g, g / math.sqrt(3)))[k % 3]
+        for j in range(-2 * n, 2 * n + 1):
+            v = j * g * math.sqrt(3) / 2 + sy + oy
+            for i in range(-2 * n, 2 * n + 1):
+                u = (i + j / 2.) * g + sx + ox
+                x, y = u * c - v * s, u * s + v * c
+                if a - E <= math.hypot(x, y) <= b + E:
+                    out.append((x, y, z, k))
+        PROGRES.update(billes=len(out), passe=3)
+        k, z = k + 1, z + dz
+    return out
+
+
+def pts_3d(res, P):
+    """Fichier .pts du calcul 3D (axe et unite choisis)."""
+    proj = AXES.get(P.get('axe'), AXES['Z'])
+    k = 25.4 if P.get('unite') == 'in' else 1.
+    return ''.join('%.6f %.6f %.6f\n' % tuple(v / k for v in proj(*p[:3]))
+                   for p in res['points'])
+
+
 # ==== SECTION 4/5 : SERVEUR LOCAL (pilotage depuis la page) ==========
 DERNIER = {'res': None, 'nom': 'billes'}
+DERNIER3D = {'res': None, 'P': {}}        # dernier calcul de la page Beta 3D
 VERROU = threading.Lock()
 
 
@@ -851,6 +1034,17 @@ class Page(BaseHTTPRequestHandler):
             except OSError:
                 txt = MANUEL
             return self.envoi(txt, 'text/markdown')
+        if chemin == '/3d':                  # page Beta 3D
+            return self.envoi(PAGE3D.replace('__VERSION__', VERSION),
+                              'text/html')
+        if chemin == '/progres3d':
+            return self.envoi(json.dumps(PROGRES))
+        if chemin == '/dl/pts3d':
+            P = DERNIER3D['P']
+            return self.envoi(pts_3d(DERNIER3D['res'], P) if DERNIER3D['res']
+                              else '', 'text/plain', re.sub(
+                                  r'[^\w-]', '_', P.get('nom') or 'billes_3d')
+                              + '.pts')
         if chemin == '/dl/pts':
             return self.envoi(fichier_pts(DERNIER['res']) if DERNIER['res']
                               else '', 'text/plain', DERNIER['nom'] + '.pts')
@@ -879,6 +1073,8 @@ class Page(BaseHTTPRequestHandler):
             self.envoi('{}')
             threading.Thread(target=self.server.shutdown).start()
             return
+        if chemin in ('/calc3d', '/export3d'):
+            return self.page3d(chemin, P)
         with VERROU:
             ETAT['n'] += 1                   # les calculs plus anciens
             P['_n'] = ETAT['n']              # s'arretent d'eux-memes
@@ -902,6 +1098,38 @@ class Page(BaseHTTPRequestHandler):
                 with open(res['fichier'], 'w', encoding='utf-8') as fo:
                     fo.write(contenu)
         self.envoi(json.dumps(res))
+
+
+def page3d(self, chemin, P):
+    """Page Beta 3D : calcul (long, avec avancement) ou export du dernier
+    calcul (sans le refaire)."""
+    if chemin == '/export3d':
+        res = DERNIER3D['res']
+        if not res:
+            return self.envoi(json.dumps({'err': 'Calcule d\'abord.'}))
+        DERNIER3D['P'] = P
+        os.makedirs(DOSSIER, exist_ok=True)
+        f = os.path.join(DOSSIER, re.sub(r'[^\w-]', '_', P.get('nom') or
+                                         'billes_3d') + '.pts')
+        with open(f, 'w', encoding='utf-8') as fo:
+            fo.write(pts_3d(res, P))
+        return self.envoi(json.dumps({'fichier': f, 'n': res['n']}))
+    with VERROU:
+        ETAT['n3d'] += 1
+        P['_n'], P['_k'] = ETAT['n3d'], 'n3d'
+    try:
+        res = entre_cylindres(P)
+    except Abandon:
+        return self.envoi('{"abandon": true}')
+    except Trop:
+        res = {'err': 'Plus de %d billes : augmente le diam\u00e8tre ou '
+               'r\u00e9duis le volume.' % MAXB}
+    if 'points' in res:
+        DERNIER3D.update(res=res, P=P)
+    self.envoi(json.dumps(res))
+
+
+Page.page3d = page3d
 
 
 def arrete_ancien(port):
@@ -984,9 +1212,9 @@ def lancer():
         sys.exit(1)
 
 
-# ==== SECTION 5/5 : PAGE WEB ET MINI MANUEL (inclus) =================
-# Le texte ci-dessous est la page affichee dans le navigateur, puis le
-# mini manuel envoye a l'assistant IA. Modifiable avec un editeur de
+# ==== SECTION 5/5 : PAGES WEB ET MINI MANUEL (inclus) ================
+# Le texte ci-dessous est le mini manuel envoye a l'assistant IA, puis la
+# page principale (PAGE) et la page Beta 3D (PAGE3D). Modifiable avec un editeur de
 # texte (garder les ''' qui l'entourent).
 
 MANUEL = r'''# Mini manuel de billes.py (pour l'assistant IA)
@@ -1337,7 +1565,10 @@ main{display:grid;height:100vh;min-height:0;padding:10px;gap:10px;
 <aside>
   <div class="entete">
     <h1>Billes sur pièce de révolution</h1>
-    <p class="sous">Centres de billes pour Creo (.pts)</p>
+    <p class="sous">Centres de billes pour Creo (.pts) · <a href="/3d"
+      target="_blank" rel="noopener" title="Remplir de billes, en plusieurs
+      couches, le volume entre deux cylindres">Bêta 3D : entre deux
+      cylindres ↗</a></p>
   </div>
   <div class="onglets" role="tablist" aria-label="Réglages">
     <button type="button" role="tab" id="o-piece" aria-controls="v-piece"
@@ -2968,7 +3199,7 @@ $('#ia-appliquer').onclick = () => {
 };
 
 /* la page parle-t-elle à la bonne version de billes.py ? */
-const VERSION = '3.9';
+const VERSION = '4.0';
 if (location.protocol !== 'file:') Promise.race([
   fetch('/ping').then(r => r.text()),
   new Promise(ok => setTimeout(() => ok('MUET'), 5000))])
@@ -2988,6 +3219,381 @@ if (location.protocol !== 'file:') Promise.race([
 
 formes(); nervs(); crChamps();
 requestAnimationFrame(() => { dessine(); calc(); });
+</script>
+</body>
+</html>
+'''
+
+
+PAGE3D = r'''<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Bêta 3D : billes entre deux cylindres</title>
+<style>
+:root{
+  --acier:#E2E6EA; --plan:#F7F8F9; --blanc:#FFFFFF; --encre:#1C2632;
+  --gris:#5D6A77; --trait:#C7CED6; --prusse:#1F4E79; --laiton:#A87A24;
+  --rouge:#B5302A;
+  --f:"Bahnschrift","DIN Alternate","DIN 2014","Roboto Condensed",
+      "Arial Narrow",Arial,sans-serif;
+}
+*{box-sizing:border-box}
+html,body{height:100%}
+body{margin:0;font:14px/1.4 var(--f);color:var(--encre);background:var(--acier);
+  display:grid;grid-template-columns:340px minmax(0,1fr);
+  font-variant-numeric:tabular-nums}
+button,input{font:inherit;color:inherit}
+:focus-visible{outline:2px solid var(--prusse);outline-offset:1px}
+aside{background:var(--plan);border-right:1px solid var(--trait);height:100vh;
+  overflow:auto;padding:15px 18px 30px}
+h1{font-size:20px;font-weight:600;margin:0;line-height:1.15}
+.sous{color:var(--gris);margin:4px 0 6px;font-size:13px}
+.beta{display:inline-block;background:var(--laiton);color:#fff;font-size:11px;
+  font-weight:700;padding:1px 6px;border-radius:3px;margin-right:6px}
+a{color:var(--prusse)}
+h3{font-size:13.5px;font-weight:600;margin:20px 0 6px}
+.aide{color:var(--gris);font-size:12.5px;margin:8px 0 0}
+.ligne{display:flex;align-items:center;justify-content:space-between;gap:12px;
+  min-height:36px;padding:3px 0;font-size:13.5px}
+.ligne+.ligne{border-top:1px solid #E6E9EC}
+.in{display:flex;align-items:center;background:var(--blanc);width:118px;
+  flex:none;border:1px solid var(--trait);border-radius:3px}
+.in:focus-within{border-color:var(--prusse);box-shadow:0 0 0 2px rgba(31,78,121,.15)}
+.in input{flex:1;min-width:0;width:100%;border:0;background:none;
+  padding:5px 7px;outline:none;text-align:right}
+.in input::placeholder{color:#9AA5B1}
+.in i{font-style:normal;color:var(--gris);padding-right:7px;font-size:12px}
+input.faux{color:var(--rouge);font-weight:600}
+.seg{display:flex;border:1px solid var(--trait);border-radius:3px;
+  overflow:hidden;background:var(--blanc);flex:none}
+.seg label{position:relative;cursor:pointer}
+.seg input{position:absolute;opacity:0;inset:0;cursor:pointer}
+.seg span{display:block;text-align:center;padding:5px 11px;font-size:13px;
+  color:var(--gris)}
+.seg label+label span{border-left:1px solid var(--trait)}
+.seg input:checked+span{background:var(--prusse);color:#fff}
+.btn{border:1px solid var(--trait);background:var(--blanc);padding:7px 12px;
+  border-radius:3px;cursor:pointer;font-size:13.5px;text-decoration:none;
+  color:var(--encre);white-space:nowrap}
+.btn:hover{border-color:var(--gris)}
+.btn.prim{background:var(--prusse);border-color:var(--prusse);color:#fff;
+  font-weight:600}
+.btn.large{width:100%;margin-top:14px;padding:9px}
+main{display:grid;height:100vh;min-height:0;padding:10px;gap:10px;
+  grid-template-columns:minmax(0,1.2fr) minmax(0,1fr);
+  grid-template-rows:auto minmax(0,1fr)}
+.barre{grid-column:1/3;display:flex;flex-wrap:wrap;align-items:center;
+  gap:6px 22px;background:var(--plan);border:1px solid var(--trait);
+  border-radius:3px;padding:9px 14px}
+.mesure b{display:block;font-size:21px;font-weight:600;line-height:1.1}
+.mesure span{font-size:12.5px;color:var(--gris)}
+.mesure.alerte b{color:var(--rouge)}
+.actions{margin-left:auto;display:flex;gap:6px}
+#msg{flex-basis:100%;margin:0;color:var(--laiton);font-size:12.5px;
+  white-space:pre-line}
+#msg:empty{display:none}
+#msg.err{color:var(--rouge);font-weight:600}
+.panneau{background:var(--plan);border:1px solid var(--trait);border-radius:3px;
+  display:flex;flex-direction:column;min-height:0}
+.panneau header{display:flex;justify-content:space-between;gap:12px;
+  align-items:baseline;padding:7px 11px;border-bottom:1px solid var(--trait)}
+.panneau h2{font-size:15px;margin:0;font-weight:600}
+.panneau header small{color:var(--gris);font-size:12.5px;text-align:right}
+.corps{position:relative;flex:1;min-height:0}
+.calcul .corps{opacity:.5}
+.corps canvas{position:absolute;inset:0;width:100%;height:100%}
+#v3{cursor:grab}
+#occupe{position:absolute;inset:0;display:none;place-items:center;z-index:2;
+  font-size:15px;font-weight:600;color:var(--prusse)}
+.calcul #occupe{display:grid}
+#toast{position:fixed;right:16px;bottom:16px;max-width:520px;
+  background:var(--encre);color:#fff;padding:10px 14px;border-radius:3px;
+  font-size:13.5px;opacity:0;transition:opacity .2s;pointer-events:none}
+#toast.on{opacity:1}
+</style>
+</head>
+<body>
+<aside>
+  <h1>Billes entre deux cylindres</h1>
+  <p class="sous"><span class="beta">BÊTA</span>Remplissage 3D en plusieurs
+    couches · <a href="/">page principale</a></p>
+
+  <h3>Le volume à remplir</h3>
+  <div class="ligne"><label for="p-di">Ø intérieur</label><span class="in"><input
+    id="p-di" name="di" value="60" placeholder="0 = sans"><i>mm</i></span></div>
+  <div class="ligne"><label for="p-de">Ø extérieur</label><span class="in"><input
+    id="p-de" name="de" value="100"><i>mm</i></span></div>
+  <div class="ligne"><label for="p-h">Hauteur</label><span class="in"><input
+    id="p-h" name="h" value="40"><i>mm</i></span></div>
+  <div class="ligne"><label for="p-z0">Départ en z</label><span class="in"><input
+    id="p-z0" name="z0" value="0"><i>mm</i></span></div>
+
+  <h3>La bille</h3>
+  <div class="ligne"><label for="p-d">Diamètre (Ø)</label><span class="in"><input
+    id="p-d" name="d" value="5"><i>mm</i></span></div>
+  <div class="ligne"><label for="p-rb">soit un rayon de</label><span class="in"><input
+    id="p-rb" value="2.5"><i>mm</i></span></div>
+  <div class="ligne"><label for="p-jeu">Jeu entre billes</label><span class="in"><input
+    id="p-jeu" name="jeu" value="0.2"><i>mm</i></span></div>
+  <div class="ligne"><label for="p-jp">Jeu aux parois</label><span class="in"><input
+    id="p-jp" name="jp" value="0"><i>mm</i></span></div>
+
+  <h3>Export Creo</h3>
+  <div class="ligne">Axe de la pièce<div class="seg">
+    <label><input type="radio" name="axe" value="Z" checked><span>Z</span></label>
+    <label><input type="radio" name="axe" value="X"><span>X</span></label>
+    <label><input type="radio" name="axe" value="Y"><span>Y</span></label></div></div>
+  <div class="ligne">Unité du modèle<div class="seg">
+    <label><input type="radio" name="unite" value="mm" checked><span>mm</span></label>
+    <label><input type="radio" name="unite" value="in"><span>pouce</span></label></div></div>
+  <div class="ligne"><label for="p-nom">Nom du fichier</label><span class="in"><input
+    id="p-nom" name="nom" value="billes_3d" style="text-align:left"><i>.pts</i></span></div>
+
+  <button type="button" class="btn prim large" id="go">Calculer (Entrée)</button>
+  <p class="aide">Les champs acceptent un calcul : 100/2, (80-6)/2, 17,5.
+    Le calcul essaie plusieurs rangements (couches qui suivent les parois,
+    empilement compact) et garde celui qui place le plus de billes, sans
+    chevauchement. Compter quelques secondes, jusqu'à une minute pour un
+    très gros volume.</p>
+</aside>
+
+<main>
+  <div class="barre">
+    <div class="mesure"><b id="m-n">–</b><span>billes</span></div>
+    <div class="mesure"><b id="m-taux">–</b><span>du volume rempli</span></div>
+    <div class="mesure"><b id="m-c">–</b><span>couches</span></div>
+    <div class="mesure" id="b-chev"><b id="m-chev">–</b><span>chevauchements</span></div>
+    <div class="mesure"><b id="m-jeu">–</b><span>jeu mini entre billes</span></div>
+    <div class="actions">
+      <a class="btn" href="/dl/pts3d" id="dl">Télécharger le .pts</a>
+      <button type="button" class="btn prim" id="export">Exporter le .pts</button>
+    </div>
+    <p id="msg"></p>
+  </div>
+  <section class="panneau">
+    <header><h2>Vue 3D</h2><small><label><input type="checkbox" id="quart"
+      checked> ouvrir un quart</label> · glisser pour tourner, molette pour
+      zoomer, double-clic pour recentrer</small></header>
+    <div class="corps"><div id="occupe">Calcul en cours…</div>
+      <canvas id="v3"></canvas></div>
+  </section>
+  <section class="panneau">
+    <header><h2>Coupe</h2><small>plan passant par l'axe : billes coupées
+      à leur vraie taille</small></header>
+    <div class="corps"><canvas id="cp"></canvas></div>
+  </section>
+</main>
+<div id="toast" role="status"></div>
+
+<script>
+'use strict';
+const $ = s => document.querySelector(s), $$ = s => [...document.querySelectorAll(s)];
+const VERSION = '__VERSION__';
+const ZONES = [[208,59,30],[39,64,40],[163,42,30],[282,26,40],[16,50,42],[197,24,38]];
+const coul = (k, dl = 0) => { const [h, s, l] = ZONES[k % ZONES.length];
+  return `hsl(${h},${s}%,${Math.max(8, Math.min(88, l + dl))}%)`; };
+const nf = v => v == null || !Number.isFinite(+v) ? '–'
+  : (+v).toLocaleString('fr-FR', {maximumFractionDigits: 2});
+let R = null, vue = {yaw: .6, pit: -.5, zoom: 1}, drag = null, ctrl = null;
+
+/* ---------- calcul dans les champs : 35/2, 17,5, (80-6)/2, pi*10 ---------- */
+function calcTexte(v) {
+  const s = String(v == null ? '' : v).trim().toLowerCase().replace(/,/g, '.')
+    .replace(/π/g, 'pi').replace(/[×x]/g, '*').replace(/÷/g, '/')
+    .replace(/\s+/g, '');
+  if (!s) return '';
+  let i = 0;
+  const nombre = () => {
+    if (s.startsWith('pi', i)) { i += 2; return Math.PI; }
+    const m = /^(\d+\.?\d*|\.\d+)(e[-+]?\d+)?/.exec(s.slice(i));
+    if (!m) throw 0;
+    i += m[0].length; return +m[0];
+  };
+  const facteur = () => {
+    if (s[i] === '-') { i++; return -facteur(); }
+    if (s[i] === '+') { i++; return facteur(); }
+    if (s[i] === '(') { i++; const v = somme(); if (s[i++] !== ')') throw 0; return v; }
+    return nombre();
+  };
+  const produit = () => { let v = facteur();
+    while (s[i] === '*' || s[i] === '/') v = s[i++] === '*' ? v * facteur() : v / facteur();
+    return v; };
+  const somme = () => { let v = produit();
+    while (s[i] === '+' || s[i] === '-') v = s[i++] === '+' ? v + produit() : v - produit();
+    return v; };
+  try { const r = somme();
+    return i === s.length && Number.isFinite(r) ? String(+r.toFixed(6)) : null;
+  } catch (e) { return null; }
+}
+const valeur = v => { const r = calcTexte(v); return r === null ? v : r; };
+function calculeChamp(e) {
+  if (e.name === 'nom') return;
+  const r = calcTexte(e.value);
+  e.classList.toggle('faux', r === null);
+  if (r !== null && r !== e.value.trim()) {
+    e.value = r; e.dispatchEvent(new Event('input', {bubbles: true}));
+  }
+}
+const CHAMPS = 'aside .in input';
+document.addEventListener('change', e => { if (e.target.matches(CHAMPS)) calculeChamp(e.target); }, true);
+document.addEventListener('keydown', e => {
+  if (e.key === 'Enter' && e.target.matches(CHAMPS)) { calculeChamp(e.target); calculer(); }
+}, true);
+$('#p-rb').addEventListener('input', e => {
+  const v = calcTexte(e.target.value); if (v) $('#p-d').value = String(+(2 * v).toFixed(6));
+});
+$('#p-d').addEventListener('input', e => {
+  const v = calcTexte(e.target.value); if (v) $('#p-rb').value = String(+(v / 2).toFixed(6));
+});
+
+function params() {
+  const o = {};
+  for (const e of $$('aside [name]')) {
+    if (e.type === 'radio') { if (e.checked) o[e.name] = e.value; }
+    else o[e.name] = e.name === 'nom' ? e.value : valeur(e.value);
+  }
+  return o;
+}
+function toast(t) {
+  const el = $('#toast'); el.textContent = t; el.classList.add('on');
+  clearTimeout(el._t); el._t = setTimeout(() => el.classList.remove('on'), 4500);
+}
+function message(t, err) { $('#msg').textContent = t || ''; $('#msg').classList.toggle('err', !!err); }
+
+/* ---------- calcul (Python) avec avancement ---------- */
+async function calculer() {
+  if (ctrl) ctrl.abort();
+  const ac = ctrl = new AbortController();
+  document.body.classList.add('calcul');
+  const suivi = setInterval(async () => {
+    try {
+      const p = await (await fetch('/progres3d')).json();
+      if (p.billes != null) $('#occupe').textContent = `Calcul en cours… essai ${
+        p.passe || 1} sur 3, ${p.billes.toLocaleString('fr-FR')} billes`;
+    } catch (e) {}
+  }, 400);
+  let r;
+  try {
+    const rep = await fetch('/calc3d', {method: 'POST', signal: ac.signal,
+      headers: {'Content-Type': 'application/json'}, body: JSON.stringify(params())});
+    r = await rep.json();
+  } catch (e) {
+    if (e.name !== 'AbortError') message('Impossible de joindre le programme Python : '
+      + 'la fenêtre noire est-elle ouverte ? Relance-le puis recharge la page.', true);
+    return;
+  } finally {
+    clearInterval(suivi);
+    if (ac === ctrl) { document.body.classList.remove('calcul');
+      $('#occupe').textContent = 'Calcul en cours…'; }
+  }
+  if (ac !== ctrl || r.abandon) return;
+  if (r.err) { message(Array.isArray(r.err) ? r.err.join('\n') : r.err, true); return; }
+  R = r; bilan(); dessine();
+}
+function bilan() {
+  $('#m-n').textContent = nf(R.n); $('#m-taux').textContent = nf(R.taux) + ' %';
+  $('#m-c').textContent = R.couches; $('#m-chev').textContent = R.chev;
+  $('#b-chev').classList.toggle('alerte', R.chev > 0);
+  $('#m-jeu').textContent = R.jeu == null ? '–' : nf(R.jeu) + ' mm';
+  message(`Rangement retenu : ${R.methode} (essais : ${R.essais.map(e =>
+    e[0] + ' ' + nf(e[1])).join(', ')}). Calcul en ${nf(R.temps)} s.`
+    + (R.dmin == null ? '' : `\nDistance mini entre 2 centres : ${nf(R.dmin)} mm `
+    + `→ dans Creo, une sphère de rayon ${nf(R.dmin / 2)} mm maxi ne touche pas sa voisine.`));
+}
+$('#go').onclick = calculer;
+$('#export').onclick = async () => {
+  try {
+    const r = await (await fetch('/export3d', {method: 'POST',
+      headers: {'Content-Type': 'application/json'}, body: JSON.stringify(params())})).json();
+    toast(r.fichier ? `Fichier exporté (${nf(r.n)} points) : ${r.fichier}` : r.err);
+  } catch (e) { toast('Programme Python injoignable.'); }
+};
+
+/* ---------- dessins ---------- */
+function toile(id) {
+  const c = $(id), k = devicePixelRatio || 1, W = c.clientWidth, H = c.clientHeight;
+  c.width = Math.max(1, Math.round(W * k)); c.height = Math.max(1, Math.round(H * k));
+  const x = c.getContext('2d'); x.setTransform(k, 0, 0, k, 0, 0);
+  return [x, W, H];
+}
+function vue3d() {
+  const [x, W, H] = toile('#v3');
+  if (!R || W < 40) return;
+  const [Ri, Re, z0, Hp] = R.piece, d = R.d, zm = z0 + Hp / 2;
+  const cy = Math.cos(vue.yaw), sy = Math.sin(vue.yaw), cp = Math.cos(vue.pit), sp = Math.sin(vue.pit);
+  const k = Math.min(W, H) / 2.3 / Math.max(Re, Hp / 2) * vue.zoom;
+  const proj = (X, Y, Z) => { const x1 = X * cy - Y * sy, y1 = X * sy + Y * cy;
+    return [W / 2 + x1 * k, H / 2 - ((Z - zm) * cp - y1 * sp) * k, y1 * cp + (Z - zm) * sp]; };
+  const quart = $('#quart').checked;
+  const cache = (X, Y) => quart && -X * sy - Y * cy   // quart face a nous
+    > Math.SQRT1_2 * Math.hypot(X, Y);
+  x.strokeStyle = '#9AA5B1'; x.lineWidth = 1;          // contours des cylindres
+  for (const r of [Ri, Re]) if (r > 0) for (const z of [z0, z0 + Hp]) {
+    x.beginPath();
+    for (let i = 0; i <= 96; i++) { const t = 2 * Math.PI * i / 96;
+      if (cache(Math.cos(t), Math.sin(t))) { const p = proj(r * Math.cos(t), r * Math.sin(t), z);
+        x.moveTo(p[0], p[1]); continue; }
+      const p = proj(r * Math.cos(t), r * Math.sin(t), z); x.lineTo(p[0], p[1]); }
+    x.stroke();
+  }
+  const L = [];
+  for (const p of R.points) if (!cache(p[0], p[1])) L.push([...proj(p[0], p[1], p[2]), p[3]]);
+  L.sort((a, b) => b[2] - a[2]);
+  const r = Math.max(1.2, d / 2 * k), ext = Math.max(Re, Hp / 2);
+  for (const [X, Y, p, c] of L) {
+    x.beginPath(); x.arc(X, Y, r, 0, 2 * Math.PI);
+    x.fillStyle = coul(c, -16 * p / ext); x.fill();
+    if (r > 3) { x.strokeStyle = 'rgba(28,38,50,.35)'; x.lineWidth = .7; x.stroke(); }
+  }
+}
+function coupe() {
+  const [x, W, H] = toile('#cp');
+  if (!R || W < 40) return;
+  const [Ri, Re, z0, Hp] = R.piece, d = R.d, ep = Math.max(2, Re * .08);
+  const k = Math.min((W - 40) / (2 * (Re + ep)), (H - 40) / Hp);
+  const X = r => W / 2 + r * k, Y = z => H / 2 + (z0 + Hp / 2 - z) * k;
+  const c = document.createElement('canvas'); c.width = c.height = 9;   // hachures
+  const g = c.getContext('2d'); g.strokeStyle = '#A3AEB9';
+  g.beginPath(); g.moveTo(0, 9); g.lineTo(9, 0); g.stroke();
+  x.fillStyle = x.createPattern(c, 'repeat'); x.strokeStyle = '#1C2632'; x.lineWidth = 1.5;
+  const bloc = (r1, r2) => { x.fillRect(X(r1), Y(z0 + Hp), (r2 - r1) * k, Hp * k);
+    x.strokeRect(X(r1), Y(z0 + Hp), (r2 - r1) * k, Hp * k); };
+  bloc(Re, Re + ep); bloc(-Re - ep, -Re);
+  if (Ri > 0) bloc(-Ri, Ri);
+  x.strokeStyle = '#5D6A77'; x.lineWidth = 1; x.setLineDash([16, 3, 2, 3]);
+  x.beginPath(); x.moveTo(X(0), Y(z0 + Hp) - 12); x.lineTo(X(0), Y(z0) + 12); x.stroke();
+  x.setLineDash([]);
+  for (const p of R.points) {                      // billes coupees par le plan y = 0
+    const q = (d / 2) ** 2 - p[1] ** 2;
+    if (q <= 0) continue;
+    x.beginPath(); x.arc(X(p[0]), Y(p[2]), Math.max(.8, Math.sqrt(q) * k), 0, 2 * Math.PI);
+    x.fillStyle = coul(p[3]); x.fill();
+  }
+}
+function dessine() { vue3d(); coupe(); }
+new ResizeObserver(dessine).observe($('main'));
+$('#quart').onchange = vue3d;
+$('#v3').addEventListener('mousedown', e => drag = [e.clientX, e.clientY]);
+addEventListener('mouseup', () => drag = null);
+addEventListener('mousemove', e => {
+  if (!drag) return;
+  vue.yaw += (e.clientX - drag[0]) / 120;
+  vue.pit = Math.max(-1.5, Math.min(1.5, vue.pit + (e.clientY - drag[1]) / 120));
+  drag = [e.clientX, e.clientY]; vue3d();
+});
+$('#v3').addEventListener('wheel', e => { e.preventDefault();
+  vue.zoom = Math.max(.3, Math.min(8, vue.zoom * (e.deltaY < 0 ? 1.12 : 1 / 1.12))); vue3d();
+}, {passive: false});
+$('#v3').addEventListener('dblclick', () => { vue = {yaw: .6, pit: -.5, zoom: 1}; vue3d(); });
+
+if (location.protocol === 'file:') message('Page ouverte en double-cliquant : lance '
+  + 'script.py et utilise l\'adresse qu\'il affiche, puis « Bêta 3D ».', true);
+else fetch('/ping').then(r => r.json()).then(p => { if (p.version !== VERSION)
+  message('Ancienne version de billes.py en marche (' + p.version + ') : ferme '
+    + 'les fenêtres noires et relance la dernière version.', true); }).catch(() => {});
+calculer();
 </script>
 </body>
 </html>
