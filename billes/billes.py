@@ -24,7 +24,7 @@ ICI = os.path.dirname(os.path.abspath(__file__))
 DOSSIER = os.path.join(ICI, 'export_billes')       # fichiers exportes
 GUIDE = os.path.join(ICI, 'ASSISTANT_IA.md')       # manuel perso (option)
 E = 1e-6                                 # tolerance numerique
-VERSION = '4.0'                          # doit valoir celle de la page
+VERSION = '4.1'                          # doit valoir celle de la page
 MAXB = 150000                            # plafond de billes calculees
 ETAT = {'n': 0, 'n3d': 0}                # numero du dernier calcul demande
 
@@ -785,85 +785,163 @@ def fichier_pts(res):
                    for b in res['billes'] if b[6] in (0, 3))
 
 
-# ==== SECTION 3 bis : BETA 3D, BILLES ENTRE DEUX CYLINDRES ===========
+# ==== SECTION 3 bis : BETA 3D, BILLES ENTRE DEUX PAROIS ==============
 PROGRES = {}                              # avancement du calcul 3D en cours
+CACHE3D = {'cle': None, 'pts': None, 'info': None}   # dernier placement
+GEO3D = ('d', 'jeu', 'jp', 'di', 'di2', 'de', 'de2', 'z0', 'h')
 
 
-def entre_cylindres(P):
-    """BETA : remplit de billes (plusieurs couches) le volume entre deux
-    cylindres coaxiaux : diametres di (0 = pas de cylindre interieur) et de,
-    hauteur h a partir de z0. Jeu jeu entre billes, jp aux parois.
-    Les billes sont rangees en anneaux reguliers (r, z, m, phase) : m billes
-    au rayon r et a la hauteur z. Deux anneaux ne se chevauchent pas si
-    ecart() >= diametre + jeu (calcul exact) : le probleme 3D devient un
-    placement d'anneaux dans la coupe (r, z). On remplit couche par couche
-    (coques cylindriques), de l'exterieur vers l'interieur puis l'inverse,
-    et on garde le meilleur. Verification 3D independante a la fin."""
-    t0 = time.time()
-    d, jeu, jp = num(P.get('d')), max(num(P.get('jeu')), 0), \
-        max(num(P.get('jp')), 0)
-    Ri, Re = sorted((abs(num(P.get('di'))) / 2, abs(num(P.get('de'))) / 2))
+def parois(P):
+    """Les deux parois de revolution (cylindre, ou cone si le diametre du
+    haut differe de celui du bas ; vide en haut = meme diametre) et ce
+    qu'elles laissent aux CENTRES des billes : rayon mini A(z), rayon maxi
+    B(z), hauteurs zmin..zmax. Distance au cone mesuree perpendiculairement
+    a la paroi (d'ou le facteur racine(1 + pente^2))."""
+    d, jp = num(P.get('d')), max(num(P.get('jp')), 0)
     z0, H = num(P.get('z0')), num(P.get('h'))
-    if d <= 0 or Re <= 0 or H <= 0:
+    ib = abs(num(P.get('di'))) / 2
+    ih = abs(lim(P, 'di2', 2 * ib)) / 2
+    eb = abs(num(P.get('de'))) / 2
+    eh = abs(lim(P, 'de2', 2 * eb)) / 2
+    if ib + ih > eb + eh:                     # ordre libre
+        ib, ih, eb, eh = eb, eh, ib, ih
+    c = d / 2 + jp
+    pi_ = (ih - ib) / H if H > 0 else 0.
+    pe = (eh - eb) / H if H > 0 else 0.
+    ci, ce = c * math.sqrt(1 + pi_ * pi_), c * math.sqrt(1 + pe * pe)
+    dedans = ib > 0 or ih > 0                 # cylindre interieur present
+
+    def A(z):
+        return ib + pi_ * (z - z0) + ci if dedans else 0.
+
+    def B(z):
+        return eb + pe * (z - z0) - ce
+    vol = math.pi * H / 3 * ((eb * eb + eb * eh + eh * eh) -
+                             (ib * ib + ib * ih + ih * ih))
+    return dict(A=A, B=B, zmin=z0 + c, zmax=z0 + H - c, vol=vol, d=d,
+                piece=[ib, ih, eb, eh, z0, H])
+
+
+def entre_parois(P):
+    """BETA : remplit de billes (plusieurs couches) le volume entre deux
+    parois coaxiales (cylindres ou cones). Le placement (long) est garde en
+    memoire : changer un retrait ou cliquer une bille ne le refait pas."""
+    t0 = time.time()
+    W, jeu = parois(P), max(num(P.get('jeu')), 0)
+    d, H = W['d'], num(P.get('h'))
+    zs = (W['zmin'], (W['zmin'] + W['zmax']) / 2, W['zmax'])
+    if d <= 0 or W['piece'][2] + W['piece'][3] <= 0 or H <= 0:
         return {'err': 'Indique le Ø extérieur, la hauteur et le '
                 'diamètre des billes (plus grands que 0).'}
-    g = d + jeu
-    a = Ri + d / 2 + jp if Ri > 0 else 0.     # rayons mini / maxi des centres
-    b = Re - d / 2 - jp
-    zmin, zmax = z0 + d / 2 + jp, z0 + H - d / 2 - jp
-    if b < a - E or zmax < zmin - E:
+    if W['zmax'] < W['zmin'] - E or all(W['B'](z) < W['A'](z) - E
+                                         for z in zs):
         return {'err': 'Les billes ne rentrent pas : espace trop petit pour '
                 'ce diamètre (et ces jeux).'}
-    vol = math.pi * (Re * Re - Ri * Ri) * H
-    if vol * 0.75 / (math.pi * d ** 3 / 6) > MAXB:
+    if W['vol'] * 0.75 / (math.pi * d ** 3 / 6) > MAXB:
         raise Trop()
-    PROGRES.clear()
-    essais = []
-    for nom, sens in (('couches depuis l\'ext\u00e9rieur', -1),
-                      ('couches depuis l\'int\u00e9rieur', 1)):
-        essais.append((nom, [(r * math.cos(ph + 2 * math.pi * j / m),
-                              r * math.sin(ph + 2 * math.pi * j / m), z, k)
-                             for r, z, m, ph, k in coques(a, b, zmin, zmax,
-                                                          g, sens, P)
-                             for j in range(m)]))
-    essais.append(('empilement compact', max(
-        (reseau(a, b, zmin, zmax, g, ox * g, oy * g, rot, P)
-         for ox, oy, rot in ((0, 0, 0), (.33, 0, .3), (0, .25, .7),
-                             (.5, .2, 1.1), (.15, .4, .15), (.4, .4, .5))),
-        key=len)))
-    meth, pts = max(essais, key=lambda x: len(x[1]))
-    n, dmin = contacts([p[:3] for p in pts], d)
-    N = len(pts)
-    return {'points': [[round(v, 5) for v in p[:3]] + [p[3]] for p in pts],
-            'n': N, 'couches': len({p[3] for p in pts}), 'methode': meth,
-            'chev': n, 'jeu': None if dmin is None else round(dmin - d, 4),
-            'dmin': None if dmin is None else round(dmin, 4),
-            'taux': round(100 * N * math.pi * d ** 3 / 6 / vol, 1),
-            'essais': [[nom, len(p)] for nom, p in essais],
-            'temps': round(time.time() - t0, 1),
-            'piece': [Ri, Re, z0, H], 'd': d}
+    cle = json.dumps([num(P.get(k)) if k not in ('di2', 'de2') else
+                      str(P.get(k, '')).strip() for k in GEO3D])
+    repris = CACHE3D['cle'] == cle
+    if not repris:
+        PROGRES.clear()
+        g = d + jeu
+        essais = []
+        for nom, sens in (('couches depuis l\'extérieur', -1),
+                          ('couches depuis l\'intérieur', 1)):
+            essais.append((nom, [
+                (r * math.cos(ph + 2 * math.pi * j / m),
+                 r * math.sin(ph + 2 * math.pi * j / m), z, k)
+                for r, z, m, ph, k in coques(W, g, sens, P)
+                for j in range(m)]))
+        essais.append(('empilement compact', max(
+            (reseau(W, g, ox * g, oy * g, rot, P)
+             for ox, oy, rot in ((0, 0, 0), (.33, 0, .3), (0, .25, .7),
+                                 (.5, .2, 1.1), (.15, .4, .15), (.4, .4, .5))),
+            key=len)))
+        meth, pts = max(essais, key=lambda x: len(x[1]))
+        CACHE3D.update(cle=None, pts=pts, info=dict(
+            methode=meth, essais=[[nom, len(p)] for nom, p in essais],
+            temps_placement=round(time.time() - t0, 1)))
+        CACHE3D['cle'] = cle                  # seulement si tout a abouti
+    pts = CACHE3D['pts']
+    st = retraits3d(pts, P, d, W, cle if P.get('cle_man') == cle else None)
+    garde = [p[:3] for p, s in zip(pts, st) if s in (0, 3)]
+    n, dmin = contacts(garde, d)
+    res = {'points': [[round(v, 5) for v in p[:3]] + [p[3], s]
+                      for p, s in zip(pts, st)],
+           'n': len(garde), 'total': len(pts), 'cle': cle, 'repris': repris,
+           'couches': len({p[3] for p in pts}), 'chev': n,
+           'jeu': None if dmin is None else round(dmin - d, 4),
+           'dmin': None if dmin is None else round(dmin, 4),
+           'taux': round(100 * len(garde) * math.pi * d ** 3 / 6 / W['vol'],
+                         1) if W['vol'] > 0 else 0,
+           'temps': round(time.time() - t0, 1), 'piece': W['piece'], 'd': d}
+    res.update(CACHE3D['info'])
+    return res
 
 
-def coques(a, b, zmin, zmax, g, sens, P):
-    """Couches cylindriques successives de a vers b (sens 1) ou de b vers a (sens -1).
-    Pour chaque couche, on essaie plusieurs rayons (couche voisine plus ou
-    moins emboitee) et on garde celui qui donne le plus de billes par mm
-    d'epaisseur. Renvoie [(r, z, m, phase, n couche)]."""
+def retraits3d(pts, P, d, W, cle):
+    """Etat de chaque bille : 0 gardee, 1 hors secteur, 2 enlevee au clic,
+    3 remise au clic, 4 sous une nervure (epaisseur debut en bas, fin en
+    haut). Les clics (numeros de billes) ne valent que pour le placement
+    sur lequel ils ont ete faits."""
+    a0, span = num(P.get('a0')), min(num(P.get('span')) or 360, 360)
+    z0, H = W['piece'][4], W['piece'][5]
+    nerv = []
+    for g in P.get('nerv') or []:
+        t1, n = num(g.get('t')), int(num(g.get('n')))
+        t2 = lim(g, 't2', t1)
+        if min(t1, t2) < 0 or max(t1, t2) <= 0 or n <= 0:
+            continue
+        z1, z2 = sorted((lim(g, 'z1', -1e18), lim(g, 'z2', 1e18)))
+        r1, r2 = sorted((lim(g, 'r1', 0.), lim(g, 'r2', 1e18)))
+        nerv.append(([(num(g.get('a')) + 360. * q / n) % 360
+                      for q in range(n)], max(num(g.get('j')), 0), z1, z2,
+                     r1, r2, max(z1, z0), min(z2, z0 + H), t1, t2, []))
+    man = set()
+    if cle:
+        for i in P.get('man') or []:
+            try:
+                man.add(int(i))
+            except (TypeError, ValueError):
+                pass
+    out = []
+    for i, (x, y, z, k) in enumerate(pts):
+        t = math.degrees(math.atan2(y, x)) % 360
+        s = 1 if span < 360 - E and (t - a0) % 360 > span + E else 0
+        if nerv and sur_nervure(math.hypot(x, y), t, z, z, d, nerv):
+            s = 4
+        elif i in man:
+            s = 3 if s else 2
+        out.append(s)
+    return out
+
+
+def coques(W, g, sens, P):
+    """Couches qui suivent une paroi, de l'exterieur vers l'interieur
+    (sens -1) ou l'inverse (sens 1). Les billes sont en anneaux reguliers
+    (r, z, m, phase) : m billes au rayon r et a la hauteur z ; deux anneaux
+    ne se chevauchent pas si ecart() >= g (calcul exact), donc tout se
+    joue dans la coupe (r, z). Pour chaque couche, plusieurs ecartements
+    sont essayes (couche plus ou moins emboitee dans la precedente) et on
+    garde celui qui place le plus de billes par mm d'epaisseur.
+    Renvoie [(r, z, m, phase, n de couche)]."""
+    A, B, zmin, zmax = W['A'], W['B'], W['zmin'], W['zmax']
     h = g / 12                                # pas de recherche en hauteur
     grille, tout = {}, []
 
     def libre(r, z, m, ph, essai):
-        A, X, Z = (r, z, m, ph), int(math.floor(r / g)), \
+        T, X, Z = (r, z, m, ph), int(math.floor(r / g)), \
             int(math.floor(z / g))
         for i in (-1, 0, 1):
             for j in (-1, 0, 1):
-                for B in grille.get((X + i, Z + j), ()):
-                    if ecart(A, B) < g - 1e-9:
+                for U in grille.get((X + i, Z + j), ()):
+                    if ecart(T, U) < g - 1e-9:
                         return False
-        for B in reversed(essai):             # meme couche, rangees d'avant
-            if z - B[1] >= g:
+        for U in reversed(essai):             # meme couche, rangees d'avant
+            if z - U[1] >= g:
                 break
-            if ecart(A, B) < g - 1e-9:
+            if ecart(T, U) < g - 1e-9:
                 return False
         return True
 
@@ -874,77 +952,94 @@ def coques(a, b, zmin, zmax, g, sens, P):
             out = [p[3] + math.pi / (m * p[2] // math.gcd(m, p[2])), p[3]]
         return out + [2 * math.pi / m * q / 8 for q in range(8)]
 
-    def coque(rho, k):
-        M = 1 if rho < g / 2 else m_max(rho, g)
-        if M == 1:
-            rho = 0. if rho < g / 2 else rho
-        opts = [M] if M <= 3 else [M, M - 1]
+    def coque(f, k):                          # f(z) : rayon de la couche
+        def rayon(z):
+            r = f(z)
+            if not A(z) - E <= r <= B(z) + E:
+                return None
+            return 0. if r < g / 2 and A(z) <= E else max(r, 0.)
+
+        def maxi(r):
+            return 1 if r < E else m_max(r, g)
         essai, z = [], zmin
         while z <= zmax + E:
             veille(P)
             trouve, zz = None, z
             while zz <= zmax + E and not trouve:
-                for m in opts:
-                    for ph in phases(m, essai):
-                        if libre(rho, zz, m, ph, essai):
-                            trouve = (m, ph)
+                r = rayon(zz)
+                if r is not None:
+                    M = maxi(r)
+                    for m in ([M] if M <= 3 else [M, M - 1]):
+                        for ph in phases(m, essai):
+                            if libre(r, zz, m, ph, essai):
+                                trouve = (r, m, ph)
+                                break
+                        if trouve:
                             break
-                    if trouve:
-                        break
                 if not trouve:
                     zz += h
             if not trouve:
                 break
+            r, m, ph = trouve
             if zz > z + E:                    # affinage par dichotomie
                 lo = max(z, zz - h)
                 for _ in range(10):
                     mi = (lo + zz) / 2
-                    if libre(rho, mi, trouve[0], trouve[1], essai):
-                        zz = mi
+                    rm = rayon(mi)
+                    if rm is not None and m <= maxi(rm) and \
+                            libre(rm, mi, m, ph, essai):
+                        zz, r = mi, rm
                     else:
                         lo = mi
-            essai.append((rho, zz, trouve[0], trouve[1], k))
+            essai.append((r, zz, m, ph, k))
             z = zz + h / 3
         return essai
-    fin = a if sens < 0 else b
-    rho, k = (b if sens < 0 else a), 0
+    base, autre = (B, A) if sens < 0 else (A, B)
+    pente = (base(zmax) - base(zmin)) / (zmax - zmin) if zmax > zmin else 0.
+    fac, zm = math.sqrt(1 + pente * pente), (zmin + zmax) / 2
+
+    def decale(o):
+        return lambda z: base(z) + sens * o
+    o, k, avant = 0., 0, base
     while True:
         if k == 0:
-            cands = [rho]
+            cands = [(0., base, False)]
         else:
-            cands = [rho + sens * g * f for f in (0.8, 0.866, 0.93, 1.0)]
-            cands = [c for c in cands if a - E <= c <= b + E]
-            if abs(fin - rho) > E and fin not in cands:
-                cands.append(fin)             # couche collee a l'autre paroi
+            cands = [(o + g * f * fac, decale(o + g * f * fac), False)
+                     for f in (0.8, 0.866, 0.93, 1.0)]
+            cands.append((None, autre, True))  # couche collee a l'autre paroi
         best = None
-        for c in cands:
-            ess = coque(c, k)
+        for oo, f, fin in cands:
+            ess = coque(f, k)
             n = sum(x[2] for x in ess)
-            sc = n if k == 0 else n / max(abs(c - rho), g / 2)
+            sc = n if k == 0 else n / max(abs(f(zm) - avant(zm)), g / 2)
             if n and (best is None or sc > best[0] + E):
-                best = (sc, c, ess)
+                best = (sc, oo, f, fin, ess)
         if not best:
             break
-        for A in best[2]:
-            grille.setdefault((int(math.floor(A[0] / g)),
-                               int(math.floor(A[1] / g))), []).append(A)
-        tout += best[2]
+        for U in best[4]:
+            grille.setdefault((int(math.floor(U[0] / g)),
+                               int(math.floor(U[1] / g))), []).append(U)
+        tout += best[4]
         PROGRES.update(billes=sum(x[2] for x in tout), couche=k + 1,
                        passe=1 if sens < 0 else 2)
-        rho, k = best[1], k + 1
-        if abs(rho - fin) < E:
+        if best[3]:
             break
+        o, avant, k = best[1], best[2], k + 1
     return tout
 
 
-def reseau(a, b, zmin, zmax, g, ox, oy, rot, P):
+def reseau(W, g, ox, oy, rot, P):
     """Empilement compact regulier (cubique a faces centrees : plans
     hexagonaux de pas g empiles en ABC tous les g*0.816), decale de (ox, oy)
     et tourne de rot, limite au volume. Ideal loin des parois."""
+    A, B, zmin, zmax = W['A'], W['B'], W['zmin'], W['zmax']
     dz, out, c, s = g * math.sqrt(2. / 3), [], math.cos(rot), math.sin(rot)
-    n, k, z = int(b / g) + 3, 0, zmin
+    n = int(max(B(zmin), B(zmax)) / g) + 3
+    k, z = 0, zmin
     while z <= zmax + E:
         veille(P)
+        a, b = A(z) - E, B(z) + E
         sx, sy = ((0, 0), (g / 2, g / (2 * math.sqrt(3))),
                   (g, g / math.sqrt(3)))[k % 3]
         for j in range(-2 * n, 2 * n + 1):
@@ -952,7 +1047,7 @@ def reseau(a, b, zmin, zmax, g, ox, oy, rot, P):
             for i in range(-2 * n, 2 * n + 1):
                 u = (i + j / 2.) * g + sx + ox
                 x, y = u * c - v * s, u * s + v * c
-                if a - E <= math.hypot(x, y) <= b + E:
+                if a <= math.hypot(x, y) <= b:
                     out.append((x, y, z, k))
         PROGRES.update(billes=len(out), passe=3)
         k, z = k + 1, z + dz
@@ -960,11 +1055,11 @@ def reseau(a, b, zmin, zmax, g, ox, oy, rot, P):
 
 
 def pts_3d(res, P):
-    """Fichier .pts du calcul 3D (axe et unite choisis)."""
+    """Fichier .pts du calcul 3D : billes gardees (axe et unite choisis)."""
     proj = AXES.get(P.get('axe'), AXES['Z'])
     k = 25.4 if P.get('unite') == 'in' else 1.
     return ''.join('%.6f %.6f %.6f\n' % tuple(v / k for v in proj(*p[:3]))
-                   for p in res['points'])
+                   for p in res['points'] if p[4] in (0, 3))
 
 
 # ==== SECTION 4/5 : SERVEUR LOCAL (pilotage depuis la page) ==========
@@ -1118,7 +1213,7 @@ def page3d(self, chemin, P):
         ETAT['n3d'] += 1
         P['_n'], P['_k'] = ETAT['n3d'], 'n3d'
     try:
-        res = entre_cylindres(P)
+        res = entre_parois(P)
     except Abandon:
         return self.envoi('{"abandon": true}')
     except Trop:
@@ -1567,8 +1662,8 @@ main{display:grid;height:100vh;min-height:0;padding:10px;gap:10px;
     <h1>Billes sur pièce de révolution</h1>
     <p class="sous">Centres de billes pour Creo (.pts) · <a href="/3d"
       target="_blank" rel="noopener" title="Remplir de billes, en plusieurs
-      couches, le volume entre deux cylindres">Bêta 3D : entre deux
-      cylindres ↗</a></p>
+      couches, le volume entre deux parois (cylindres ou cônes)">Bêta 3D :
+      entre deux parois ↗</a></p>
   </div>
   <div class="onglets" role="tablist" aria-label="Réglages">
     <button type="button" role="tab" id="o-piece" aria-controls="v-piece"
@@ -3199,7 +3294,7 @@ $('#ia-appliquer').onclick = () => {
 };
 
 /* la page parle-t-elle à la bonne version de billes.py ? */
-const VERSION = '4.0';
+const VERSION = '4.1';
 if (location.protocol !== 'file:') Promise.race([
   fetch('/ping').then(r => r.text()),
   new Promise(ok => setTimeout(() => ok('MUET'), 5000))])
@@ -3230,7 +3325,7 @@ PAGE3D = r'''<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Bêta 3D : billes entre deux cylindres</title>
+<title>Bêta 3D : billes entre deux parois</title>
 <style>
 :root{
   --acier:#E2E6EA; --plan:#F7F8F9; --blanc:#FFFFFF; --encre:#1C2632;
@@ -3308,6 +3403,19 @@ main{display:grid;height:100vh;min-height:0;padding:10px;gap:10px;
 #occupe{position:absolute;inset:0;display:none;place-items:center;z-index:2;
   font-size:15px;font-weight:600;color:var(--prusse)}
 .calcul #occupe{display:grid}
+.duo{display:flex;gap:4px;flex:none}
+.duo .in{width:76px}
+.tete{display:flex;justify-content:flex-end;gap:4px;font-size:11.5px;color:var(--gris);
+  margin:-2px 0 -4px}
+.tete span{width:76px;text-align:center}
+.nerv{border:1px solid var(--trait);border-radius:3px;background:var(--blanc);
+  padding:2px 9px 6px;margin:8px 0}
+.nerv .titre{display:flex;justify-content:space-between;align-items:center;
+  font-weight:600;font-size:13px;padding:5px 0 2px}
+.nerv .ligne{min-height:32px;font-size:13px}
+.btn.petit{padding:3px 9px;font-size:12.5px}
+.btn.lien{border:0;background:none;color:var(--rouge);padding:2px 4px}
+.boutons{display:flex;gap:6px;margin-top:8px;flex-wrap:wrap}
 #toast{position:fixed;right:16px;bottom:16px;max-width:520px;
   background:var(--encre);color:#fff;padding:10px 14px;border-radius:3px;
   font-size:13.5px;opacity:0;transition:opacity .2s;pointer-events:none}
@@ -3316,15 +3424,18 @@ main{display:grid;height:100vh;min-height:0;padding:10px;gap:10px;
 </head>
 <body>
 <aside>
-  <h1>Billes entre deux cylindres</h1>
+  <h1>Billes entre deux parois</h1>
   <p class="sous"><span class="beta">BÊTA</span>Remplissage 3D en plusieurs
-    couches · <a href="/">page principale</a></p>
+    couches, cylindres ou cônes · <a href="/">page principale</a></p>
 
   <h3>Le volume à remplir</h3>
-  <div class="ligne"><label for="p-di">Ø intérieur</label><span class="in"><input
-    id="p-di" name="di" value="60" placeholder="0 = sans"><i>mm</i></span></div>
-  <div class="ligne"><label for="p-de">Ø extérieur</label><span class="in"><input
-    id="p-de" name="de" value="100"><i>mm</i></span></div>
+  <div class="tete"><span>en bas</span><span>en haut</span></div>
+  <div class="ligne"><label for="p-di">Ø intérieur</label><span class="duo"><span
+    class="in"><input id="p-di" name="di" value="60" placeholder="0 = sans"><i>mm</i></span><span
+    class="in"><input id="p-di2" name="di2" placeholder="= bas"><i>mm</i></span></span></div>
+  <div class="ligne"><label for="p-de">Ø extérieur</label><span class="duo"><span
+    class="in"><input id="p-de" name="de" value="100"><i>mm</i></span><span
+    class="in"><input id="p-de2" name="de2" placeholder="= bas"><i>mm</i></span></span></div>
   <div class="ligne"><label for="p-h">Hauteur</label><span class="in"><input
     id="p-h" name="h" value="40"><i>mm</i></span></div>
   <div class="ligne"><label for="p-z0">Départ en z</label><span class="in"><input
@@ -3339,6 +3450,19 @@ main{display:grid;height:100vh;min-height:0;padding:10px;gap:10px;
     id="p-jeu" name="jeu" value="0.2"><i>mm</i></span></div>
   <div class="ligne"><label for="p-jp">Jeu aux parois</label><span class="in"><input
     id="p-jp" name="jp" value="0"><i>mm</i></span></div>
+
+  <div id="retraits">
+  <h3>Enlever des billes</h3>
+  <div class="ligne"><label for="p-a0">Garder à partir de</label><span class="in"><input
+    id="p-a0" name="a0" value="0"><i>°</i></span></div>
+  <div class="ligne"><label for="p-span">sur un secteur de</label><span class="in"><input
+    id="p-span" name="span" value="360"><i>°</i></span></div>
+  <div id="nervs"></div>
+  <div class="boutons"><button type="button" class="btn petit" id="ajnerv">+ Nervure</button>
+    <button type="button" class="btn petit" id="annclic" disabled>Annuler les clics</button></div>
+  <p class="aide">Clic sur une bille dans la vue 3D : enlevée. Re-clic : remise.
+    Le placement est gardé : enlever ne refait pas le calcul long.</p>
+  </div>
 
   <h3>Export Creo</h3>
   <div class="ligne">Axe de la pièce<div class="seg">
@@ -3361,7 +3485,8 @@ main{display:grid;height:100vh;min-height:0;padding:10px;gap:10px;
 
 <main>
   <div class="barre">
-    <div class="mesure"><b id="m-n">–</b><span>billes</span></div>
+    <div class="mesure"><b id="m-n">–</b><span>billes gardées</span></div>
+    <div class="mesure"><b id="m-enl">–</b><span>enlevées</span></div>
     <div class="mesure"><b id="m-taux">–</b><span>du volume rempli</span></div>
     <div class="mesure"><b id="m-c">–</b><span>couches</span></div>
     <div class="mesure" id="b-chev"><b id="m-chev">–</b><span>chevauchements</span></div>
@@ -3374,14 +3499,14 @@ main{display:grid;height:100vh;min-height:0;padding:10px;gap:10px;
   </div>
   <section class="panneau">
     <header><h2>Vue 3D</h2><small><label><input type="checkbox" id="quart"
-      checked> ouvrir un quart</label> · glisser pour tourner, molette pour
-      zoomer, double-clic pour recentrer</small></header>
+      checked> ouvrir un quart</label> · clic : enlever/remettre ·
+      double-clic : recentrer</small></header>
     <div class="corps"><div id="occupe">Calcul en cours…</div>
       <canvas id="v3"></canvas></div>
   </section>
   <section class="panneau">
     <header><h2>Coupe</h2><small>plan passant par l'axe : billes coupées
-      à leur vraie taille</small></header>
+      à leur vraie taille, enlevées en contour</small></header>
     <div class="corps"><canvas id="cp"></canvas></div>
   </section>
 </main>
@@ -3448,12 +3573,42 @@ $('#p-d').addEventListener('input', e => {
   const v = calcTexte(e.target.value); if (v) $('#p-rb').value = String(+(v / 2).toFixed(6));
 });
 
+/* ---------- nervures (bandes de matière qui enlèvent des billes) ---------- */
+const CH_NERV = [['n', 'Nombre sur le tour', '', '3'], ['a', 'Angle de la 1re', '°', '0'],
+  ['t', 'Épaisseur en bas', 'mm', '4'], ['t2', 'Épaisseur en haut', 'mm', ''],
+  ['j', 'Jeu autour', 'mm', '0'], ['z1', 'De z', 'mm', ''], ['z2', 'à z', 'mm', ''],
+  ['r1', 'Du rayon', 'mm', ''], ['r2', 'au rayon', 'mm', '']];
+function ajouteNervure() {
+  const b = document.createElement('div'); b.className = 'nerv';
+  b.innerHTML = '<div class="titre"><span></span><button type="button" '
+    + 'class="btn lien" title="Supprimer cette nervure">Supprimer</button></div>'
+    + CH_NERV.map(([k, t, u, v]) => `<div class="ligne"><label>${t}</label><span class="in">`
+      + `<input data-n="${k}" value="${v}" placeholder="${k === 't2' ? '= bas' : u ? 'tout' : ''}">`
+      + `<i>${u}</i></span></div>`).join('');
+  b.querySelector('button').onclick = () => { b.remove(); numerote(); bientot(); };
+  $('#nervs').append(b); numerote();
+}
+function numerote() { $$('.nerv .titre span').forEach((e, i) => e.textContent = 'Nervure ' + (i + 1)); }
+$('#ajnerv').onclick = () => { ajouteNervure(); bientot(); };
+
+/* ---------- clics dans la vue 3D : billes enlevées / remises ---------- */
+let MAN = new Set(), CLE = null;
+function majClics() {
+  $('#annclic').disabled = !MAN.size;
+  $('#annclic').textContent = MAN.size ? `Annuler les clics (${MAN.size})` : 'Annuler les clics';
+}
+$('#annclic').onclick = () => { MAN.clear(); majClics(); calculer(); };
+
 function params() {
   const o = {};
   for (const e of $$('aside [name]')) {
     if (e.type === 'radio') { if (e.checked) o[e.name] = e.value; }
     else o[e.name] = e.name === 'nom' ? e.value : valeur(e.value);
   }
+  o.nerv = $$('.nerv').map(b => { const g = {};
+    for (const e of b.querySelectorAll('[data-n]')) g[e.dataset.n] = valeur(e.value);
+    return g; });
+  o.man = [...MAN]; o.cle_man = CLE;
   return o;
 }
 function toast(t) {
@@ -3462,11 +3617,19 @@ function toast(t) {
 }
 function message(t, err) { $('#msg').textContent = t || ''; $('#msg').classList.toggle('err', !!err); }
 
+/* un retrait modifié : nouveau calcul (rapide, le placement est gardé) */
+let tmRet = null;
+function bientot() { clearTimeout(tmRet); tmRet = setTimeout(calculer, 350); }
+$('#retraits').addEventListener('input', e => {
+  if (e.target.matches('input') && calcTexte(e.target.value) !== null) bientot();
+});
+
 /* ---------- calcul (Python) avec avancement ---------- */
 async function calculer() {
+  clearTimeout(tmRet);
   if (ctrl) ctrl.abort();
   const ac = ctrl = new AbortController();
-  document.body.classList.add('calcul');
+  const tmOcc = setTimeout(() => document.body.classList.add('calcul'), 200);
   const suivi = setInterval(async () => {
     try {
       const p = await (await fetch('/progres3d')).json();
@@ -3484,21 +3647,27 @@ async function calculer() {
       + 'la fenêtre noire est-elle ouverte ? Relance-le puis recharge la page.', true);
     return;
   } finally {
-    clearInterval(suivi);
+    clearInterval(suivi); clearTimeout(tmOcc);
     if (ac === ctrl) { document.body.classList.remove('calcul');
       $('#occupe').textContent = 'Calcul en cours…'; }
   }
   if (ac !== ctrl || r.abandon) return;
   if (r.err) { message(Array.isArray(r.err) ? r.err.join('\n') : r.err, true); return; }
+  if (r.cle !== CLE) { MAN.clear(); CLE = r.cle; }     // nouveau placement : clics perdus
+  majClics();
   R = r; bilan(); dessine();
 }
 function bilan() {
-  $('#m-n').textContent = nf(R.n); $('#m-taux').textContent = nf(R.taux) + ' %';
+  const enl = R.total - R.n;
+  $('#m-n').textContent = nf(R.n); $('#m-enl').textContent = nf(enl);
+  $('#m-taux').textContent = nf(R.taux) + ' %';
   $('#m-c').textContent = R.couches; $('#m-chev').textContent = R.chev;
   $('#b-chev').classList.toggle('alerte', R.chev > 0);
   $('#m-jeu').textContent = R.jeu == null ? '–' : nf(R.jeu) + ' mm';
   message(`Rangement retenu : ${R.methode} (essais : ${R.essais.map(e =>
-    e[0] + ' ' + nf(e[1])).join(', ')}). Calcul en ${nf(R.temps)} s.`
+    e[0] + ' ' + nf(e[1])).join(', ')}). `
+    + (R.repris ? `Placement repris (calculé en ${nf(R.temps_placement)} s).`
+      : `Calcul en ${nf(R.temps)} s.`)
     + (R.dmin == null ? '' : `\nDistance mini entre 2 centres : ${nf(R.dmin)} mm `
     + `→ dans Creo, une sphère de rayon ${nf(R.dmin / 2)} mm maxi ne touche pas sa voisine.`));
 }
@@ -3512,16 +3681,19 @@ $('#export').onclick = async () => {
 };
 
 /* ---------- dessins ---------- */
+const GARDE = s => s === 0 || s === 3;
 function toile(id) {
   const c = $(id), k = devicePixelRatio || 1, W = c.clientWidth, H = c.clientHeight;
   c.width = Math.max(1, Math.round(W * k)); c.height = Math.max(1, Math.round(H * k));
   const x = c.getContext('2d'); x.setTransform(k, 0, 0, k, 0, 0);
   return [x, W, H];
 }
+let VUS = [];                                    // billes dessinées (pour le clic)
 function vue3d() {
   const [x, W, H] = toile('#v3');
+  VUS = [];
   if (!R || W < 40) return;
-  const [Ri, Re, z0, Hp] = R.piece, d = R.d, zm = z0 + Hp / 2;
+  const [ib, ih, eb, eh, z0, Hp] = R.piece, d = R.d, zm = z0 + Hp / 2, Re = Math.max(eb, eh);
   const cy = Math.cos(vue.yaw), sy = Math.sin(vue.yaw), cp = Math.cos(vue.pit), sp = Math.sin(vue.pit);
   const k = Math.min(W, H) / 2.3 / Math.max(Re, Hp / 2) * vue.zoom;
   const proj = (X, Y, Z) => { const x1 = X * cy - Y * sy, y1 = X * sy + Y * cy;
@@ -3529,64 +3701,97 @@ function vue3d() {
   const quart = $('#quart').checked;
   const cache = (X, Y) => quart && -X * sy - Y * cy   // quart face a nous
     > Math.SQRT1_2 * Math.hypot(X, Y);
-  x.strokeStyle = '#9AA5B1'; x.lineWidth = 1;          // contours des cylindres
-  for (const r of [Ri, Re]) if (r > 0) for (const z of [z0, z0 + Hp]) {
+  x.strokeStyle = '#9AA5B1'; x.lineWidth = 1;          // contours des parois
+  for (const [r, z] of [[ib, z0], [ih, z0 + Hp], [eb, z0], [eh, z0 + Hp]]) if (r > 0) {
     x.beginPath();
-    for (let i = 0; i <= 96; i++) { const t = 2 * Math.PI * i / 96;
-      if (cache(Math.cos(t), Math.sin(t))) { const p = proj(r * Math.cos(t), r * Math.sin(t), z);
-        x.moveTo(p[0], p[1]); continue; }
-      const p = proj(r * Math.cos(t), r * Math.sin(t), z); x.lineTo(p[0], p[1]); }
+    for (let i = 0; i <= 96; i++) { const t = 2 * Math.PI * i / 96,
+        p = proj(r * Math.cos(t), r * Math.sin(t), z);
+      if (cache(Math.cos(t), Math.sin(t))) x.moveTo(p[0], p[1]); else x.lineTo(p[0], p[1]); }
     x.stroke();
   }
   const L = [];
-  for (const p of R.points) if (!cache(p[0], p[1])) L.push([...proj(p[0], p[1], p[2]), p[3]]);
+  R.points.forEach((p, i) => { if (!cache(p[0], p[1]))
+    L.push([...proj(p[0], p[1], p[2]), p[3], p[4], i]); });
   L.sort((a, b) => b[2] - a[2]);
-  const r = Math.max(1.2, d / 2 * k), ext = Math.max(Re, Hp / 2);
-  for (const [X, Y, p, c] of L) {
-    x.beginPath(); x.arc(X, Y, r, 0, 2 * Math.PI);
-    x.fillStyle = coul(c, -16 * p / ext); x.fill();
-    if (r > 3) { x.strokeStyle = 'rgba(28,38,50,.35)'; x.lineWidth = .7; x.stroke(); }
+  const r = Math.max(1.2, d / 2 * k), ext = Math.max(Re, Hp / 2), pt = Math.max(1, r * .3);
+  for (const [X, Y, p, c, s] of L) {
+    x.beginPath();
+    if (GARDE(s)) {
+      x.arc(X, Y, r, 0, 2 * Math.PI); x.fillStyle = coul(c, -16 * p / ext); x.fill();
+      if (r > 3) { x.strokeStyle = 'rgba(28,38,50,.35)'; x.lineWidth = .7; x.stroke(); }
+    } else if (s === 2) {                        // enlevee au clic : contour
+      x.arc(X, Y, r * .9, 0, 2 * Math.PI); x.strokeStyle = 'rgba(181,48,42,.7)';
+      x.lineWidth = 1; x.stroke();
+    } else { x.arc(X, Y, pt, 0, 2 * Math.PI); x.fillStyle = 'rgba(93,106,119,.35)'; x.fill(); }
   }
+  VUS = L.map(([X, Y, p, c, s, i]) => [X, Y, s, i]); VUS.rayon = [r, pt];
 }
 function coupe() {
   const [x, W, H] = toile('#cp');
   if (!R || W < 40) return;
-  const [Ri, Re, z0, Hp] = R.piece, d = R.d, ep = Math.max(2, Re * .08);
+  const [ib, ih, eb, eh, z0, Hp] = R.piece, d = R.d, Re = Math.max(eb, eh),
+    ep = Math.max(2, Re * .08);
   const k = Math.min((W - 40) / (2 * (Re + ep)), (H - 40) / Hp);
   const X = r => W / 2 + r * k, Y = z => H / 2 + (z0 + Hp / 2 - z) * k;
   const c = document.createElement('canvas'); c.width = c.height = 9;   // hachures
   const g = c.getContext('2d'); g.strokeStyle = '#A3AEB9';
   g.beginPath(); g.moveTo(0, 9); g.lineTo(9, 0); g.stroke();
   x.fillStyle = x.createPattern(c, 'repeat'); x.strokeStyle = '#1C2632'; x.lineWidth = 1.5;
-  const bloc = (r1, r2) => { x.fillRect(X(r1), Y(z0 + Hp), (r2 - r1) * k, Hp * k);
-    x.strokeRect(X(r1), Y(z0 + Hp), (r2 - r1) * k, Hp * k); };
-  bloc(Re, Re + ep); bloc(-Re - ep, -Re);
-  if (Ri > 0) bloc(-Ri, Ri);
+  const bloc = P => { x.beginPath(); P.forEach(([r, z], i) => i ? x.lineTo(X(r), Y(z))
+    : x.moveTo(X(r), Y(z))); x.closePath(); x.fill(); x.stroke(); };
+  const zh = z0 + Hp;
+  for (const s of [1, -1]) bloc([[s * eb, z0], [s * eh, zh], [s * (eh + ep), zh], [s * (eb + ep), z0]]);
+  if (ib > 0 || ih > 0) bloc([[-ib, z0], [ib, z0], [ih, zh], [-ih, zh]]);
   x.strokeStyle = '#5D6A77'; x.lineWidth = 1; x.setLineDash([16, 3, 2, 3]);
-  x.beginPath(); x.moveTo(X(0), Y(z0 + Hp) - 12); x.lineTo(X(0), Y(z0) + 12); x.stroke();
+  x.beginPath(); x.moveTo(X(0), Y(zh) - 12); x.lineTo(X(0), Y(z0) + 12); x.stroke();
   x.setLineDash([]);
   for (const p of R.points) {                      // billes coupees par le plan y = 0
     const q = (d / 2) ** 2 - p[1] ** 2;
     if (q <= 0) continue;
     x.beginPath(); x.arc(X(p[0]), Y(p[2]), Math.max(.8, Math.sqrt(q) * k), 0, 2 * Math.PI);
-    x.fillStyle = coul(p[3]); x.fill();
+    if (GARDE(p[4])) { x.fillStyle = coul(p[3]); x.fill(); }
+    else { x.strokeStyle = '#9AA5B1'; x.lineWidth = .8; x.stroke(); }
   }
 }
 function dessine() { vue3d(); coupe(); }
 new ResizeObserver(dessine).observe($('main'));
 $('#quart').onchange = vue3d;
-$('#v3').addEventListener('mousedown', e => drag = [e.clientX, e.clientY]);
-addEventListener('mouseup', () => drag = null);
+
+/* clic sur une bille : la plus en avant sous le pointeur */
+let tmClic = null;                               // un double-clic n'enleve rien
+function clicBille(e) {
+  if (!R) return;
+  const b = $('#v3').getBoundingClientRect(), cx = e.clientX - b.left, cy = e.clientY - b.top;
+  const [r, pt] = VUS.rayon || [0, 0];
+  let choix = null;
+  for (const [X, Y, s, i] of VUS) {               // de l'arriere vers l'avant
+    const rr = GARDE(s) || s === 2 ? r : Math.max(pt, 3);
+    if ((X - cx) ** 2 + (Y - cy) ** 2 <= rr * rr) choix = [s, i];
+  }
+  if (!choix) return;
+  const [s, i] = choix;
+  if (s === 4) { toast('Bille sous une nervure : change la nervure pour la remettre.'); return; }
+  if (MAN.has(i)) MAN.delete(i); else MAN.add(i);
+  R.points[i][4] = {0: 2, 2: 0, 1: 3, 3: 1}[s];  // tout de suite a l'ecran
+  majClics(); dessine(); calculer();
+}
+$('#v3').addEventListener('mousedown', e => drag = [e.clientX, e.clientY, e.clientX, e.clientY]);
+addEventListener('mouseup', e => {
+  if (drag && Math.hypot(e.clientX - drag[2], e.clientY - drag[3]) < 4
+      && e.target === $('#v3')) { const ev = {clientX: e.clientX, clientY: e.clientY};
+    clearTimeout(tmClic); tmClic = setTimeout(() => clicBille(ev), 250); }
+  drag = null;
+});
 addEventListener('mousemove', e => {
   if (!drag) return;
   vue.yaw += (e.clientX - drag[0]) / 120;
   vue.pit = Math.max(-1.5, Math.min(1.5, vue.pit + (e.clientY - drag[1]) / 120));
-  drag = [e.clientX, e.clientY]; vue3d();
+  drag[0] = e.clientX; drag[1] = e.clientY; vue3d();
 });
 $('#v3').addEventListener('wheel', e => { e.preventDefault();
   vue.zoom = Math.max(.3, Math.min(8, vue.zoom * (e.deltaY < 0 ? 1.12 : 1 / 1.12))); vue3d();
 }, {passive: false});
-$('#v3').addEventListener('dblclick', () => { vue = {yaw: .6, pit: -.5, zoom: 1}; vue3d(); });
+$('#v3').addEventListener('dblclick', () => { clearTimeout(tmClic); vue = {yaw: .6, pit: -.5, zoom: 1}; vue3d(); });
 
 if (location.protocol === 'file:') message('Page ouverte en double-cliquant : lance '
   + 'script.py et utilise l\'adresse qu\'il affiche, puis « Bêta 3D ».', true);
