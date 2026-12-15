@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 # =====================================================================
-#  billes.py v3.7 - Billes sur un profil de revolution compose :
+#  billes.py v3.8 - Billes sur un profil de revolution compose :
 #  cylindres, arcs (rayon de courbure), zones plates, cones enchaines.
 #  Placement manuel ou optimise (maximum de billes), export .pts Creo.
 #  100 % bibliotheque standard Python 3.6+ : aucune dependance.
@@ -24,7 +24,7 @@ ICI = os.path.dirname(os.path.abspath(__file__))
 DOSSIER = os.path.join(ICI, 'export_billes')       # fichiers exportes
 GUIDE = os.path.join(ICI, 'ASSISTANT_IA.md')       # manuel perso (option)
 E = 1e-6                                 # tolerance numerique
-VERSION = '3.7'                          # doit valoir celle de la page
+VERSION = '3.8'                          # doit valoir celle de la page
 MAXB = 150000                            # plafond de billes calculees
 ETAT = {'n': 0}                          # numero du dernier calcul demande
 
@@ -576,6 +576,11 @@ def calcul(P):
                           + [k])
     pts = [b[7:10] for b in billes if b[6] in (0, 3)]
     n, dmin = contacts(pts, d)
+    if dmin is not None:
+        info += ('\n' if info else '') + ('Distance mini entre 2 centres : '
+                 '%.4g mm \u2192 dans Creo, une sph\u00e8re de rayon %.4g mm '
+                 'maxi ne touche pas sa voisine (bille choisie : rayon %.4g)'
+                 % (dmin, dmin / 2, d / 2))
     rr = [b[5] for b in billes if b[6] in (0, 3)]
     if rr:                                    # pour verifier dans Creo
         info += ('\n' if info else '') + ('Rayon des centres : %s mm '
@@ -1392,8 +1397,10 @@ main{display:grid;height:100vh;min-height:0;padding:10px;gap:10px;
   <section class="volet" id="v-billes" role="tabpanel" aria-labelledby="o-billes"
     hidden>
     <h3>Billes</h3>
-    <div class="ligne"><span class="lib"><label for="p-d">Diamètre</label><button type="button" class="info" data-info="d">i</button></span><span class="in"><input id="p-d" type="text" inputmode="decimal" autocomplete="off"
+    <div class="ligne"><span class="lib"><label for="p-d">Diamètre (Ø) de la bille</label><button type="button" class="info" data-info="d">i</button></span><span class="in"><input id="p-d" type="text" inputmode="decimal" autocomplete="off"
       step="any" name="d" value="6"><i>mm</i></span></div>
+    <div class="ligne"><span class="lib"><label for="p-rb">soit un rayon de</label><button type="button" class="info" data-info="rb">i</button></span><span class="in"><input id="p-rb"
+      type="text" inputmode="decimal" autocomplete="off" value="3"><i>mm</i></span></div>
     <div class="ligne"><span class="lib"><label for="p-p">Enfoncement en rainure</label><button type="button" class="info" data-info="p">i</button></span><span class="in"><input id="p-p"
       type="text" inputmode="decimal" autocomplete="off" step="any" name="p" value="0"><i>mm</i></span></div>
     <div class="ligne"><span class="lib">Côté<button type="button" class="info" data-info="side">i</button></span>
@@ -1751,11 +1758,19 @@ la jonction avec la forme d'avant (elle n'est jamais posée deux fois).`],
 rangée de cette forme. « auto » : calculé à partir du « Pas entre billes »
 de l'onglet Billes, donc adapté au rayon de chaque rangée (utile sur un
 arc ou une zone plate).`],
-  d: ['Diamètre des billes', `Diamètre des billes en mm. Les points exportés
+  rb: ['Rayon de la bille', `Même réglage que le diamètre, en rayon : les
+deux champs sont liés. Taper ici le rayon de la sphère Creo (par exemple
+2,5) remplit le diamètre (5).`],
+  d: ['Diamètre des billes', `C'est le DIAMÈTRE : pour une sphère Creo de
+rayon 2,5 mm, mettre 5 (ou taper 2,5 dans « soit un rayon de »). Sinon les
+billes sont calculées deux fois trop petites et se chevauchent dans Creo.
+\n\nDiamètre des billes en mm. Les points exportés
 sont les centres des billes : la bille est tangente au profil, ou enfoncée
 si un enfoncement est réglé.`],
   p: ['Enfoncement en rainure', `Profondeur dont chaque bille rentre dans la
 pièce (rainure, logement), en mm. 0 = bille simplement posée et tangente.
+Dans Creo, une sphère exactement tangente à la pièce peut refuser de se
+créer : mettre alors un petit enfoncement, par exemple 0,01.
 Le centre est alors à (diamètre/2 − enfoncement) du profil.`],
   side: ['Côté des billes', `Extérieur : billes posées sur la surface
 extérieure (arbre, bague).\nAlésage : billes posées à l'intérieur d'un
@@ -2240,6 +2255,16 @@ document.addEventListener('input', e => {
     e.target.classList.remove('faux');
 }, true);
 
+$('#p-rb').addEventListener('input', e => {   // rayon -> diametre
+  const v = calcTexte(e.target.value);
+  if (v) $('#p-d').value = String(+(2 * v).toFixed(6));
+});
+function syncRayon() {                         // diametre -> rayon
+  const v = calcTexte($('#p-d').value);
+  if (v && document.activeElement !== $('#p-rb'))
+    $('#p-rb').value = String(+(v / 2).toFixed(6));
+}
+
 /* ---------- échanges avec Python ---------- */
 function params() {
   const o = {man: [...man], segs: SG, nerv: NV, regles: $('#regles').value};
@@ -2322,6 +2347,7 @@ async function calc() {
 }
 function affiche(r) {
   Q = r; B = r.billes || []; lignes(); bilan(); dessine(); crApercu();
+  syncRayon();
 }
 function lignes() {
   const m = new Map();
@@ -2876,7 +2902,7 @@ $('#ia-appliquer').onclick = () => {
 };
 
 /* la page parle-t-elle à la bonne version de billes.py ? */
-const VERSION = '3.7';
+const VERSION = '3.8';
 if (location.protocol !== 'file:') Promise.race([
   fetch('/ping').then(r => r.text()),
   new Promise(ok => setTimeout(() => ok('MUET'), 5000))])
