@@ -1,0 +1,16 @@
+# billes.py : billes sur une pièce de révolution → points Creo (.pts)
+
+Seul Python 3.5 ou plus récent est nécessaire (aucune installation).
+
+- **billes_copier_coller.py**: the file to send by Outlook. It contains
+  the whole program, compressed, with no indentation: copy ALL of the text into
+  a `script.py` file and run it (double-click or `python script.py`). The page
+  opens in the browser by itself. Do **not** run it through an AI.
+  If the copy is damaged, a message says so when it starts.
+  `python script.py --source` rewrites the readable code (`billes_lisible.py`).
+- **billes.py**: the same program in readable form (web page and AI
+  mini manual included at the end of the file, section 5).
+- **fabriquer_copier_coller.py**: regenerates `billes_copier_coller.py` after
+  a change to `billes.py`.
+
+Exported files go into the `export_billes` folder, next to the script.

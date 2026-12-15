@@ -3,3 +3,5 @@ __pycache__/
 config.json
 enregistrements/
 .venv/
+export_billes/
+billes_lisible.py

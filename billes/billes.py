@@ -1,0 +1,2518 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+# =====================================================================
+#  billes.py v3.5 - Billes sur un profil de revolution compose :
+#  cylindres, arcs (rayon de courbure), zones plates, cones enchaines.
+#  Placement manuel ou optimise (maximum de billes), export .pts Creo.
+#  100 % bibliotheque standard Python 3.6+ : aucune dependance.
+#  UN SEUL FICHIER : la page web et le mini manuel de l'IA sont inclus
+#  a la fin de ce fichier (section 5). Rien d'autre a installer.
+#  Lancement : double-clic sur billes.py, ou  python billes.py
+#              -> la page s'ouvre toute seule dans le navigateur.
+#  Arret : bouton "Quitter" de la page (ou Ctrl+C dans la console)
+#  Option : un fichier ASSISTANT_IA.md pose a cote remplace le mini
+#  manuel integre.
+# =====================================================================
+
+# ==== SECTION 1/5 : PROFIL ET REGLES DE SUPPRESSION ==================
+import bisect, json, math, os, re, socket, sys, threading, time
+import urllib.request, webbrowser
+from http.server import HTTPServer, BaseHTTPRequestHandler
+from socketserver import ThreadingMixIn
+
+ICI = os.path.dirname(os.path.abspath(__file__))
+DOSSIER = os.path.join(ICI, 'export_billes')       # fichiers exportes
+GUIDE = os.path.join(ICI, 'ASSISTANT_IA.md')       # manuel perso (option)
+E = 1e-6                                 # tolerance numerique
+VERSION = '3.5'                          # doit valoir celle de la page
+MAXB = 150000                            # plafond de billes calculees
+ETAT = {'n': 0}                          # numero du dernier calcul demande
+
+
+class Abandon(Exception):
+    """Un calcul plus recent a ete demande : on arrete celui-ci."""
+
+
+class Trop(Exception):
+    """Trop de billes : on refuse plutot que de bloquer le PC."""
+
+
+def veille(P):
+    """Leve Abandon si la page a demande un calcul plus recent."""
+    if P.get('_n') is not None and P['_n'] != ETAT['n']:
+        raise Abandon()
+
+
+def num(x):
+    try:
+        return float(x)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def point(c, u):
+    """(r, z, direction phi) a l'abscisse u (mm) du troncon c.
+    Normale sortante = (sin phi, -cos phi), a droite du sens de
+    parcours (on parcourt le profil matiere a gauche)."""
+    p0, sg, rho = c['phi'], c['sg'], c['rho']
+    if not sg or rho < E:
+        return (c['r'] + u * math.cos(p0), c['z'] + u * math.sin(p0), p0)
+    p = p0 + sg * u / rho
+    return (c['r'] + sg * rho * (math.sin(p) - math.sin(p0)),
+            c['z'] - sg * rho * (math.cos(p) - math.cos(p0)), p)
+
+
+def couper(c, cut, cv, umax):
+    """1re abscisse u (0..umax) ou la forme c atteint z = cv (cut 'z')
+    ou r = cv (cut 'r'). Balayage puis dichotomie ; None si jamais."""
+    i = 1 if cut == 'z' else 0
+
+    def f(u):
+        return point(c, u)[i] - cv
+    a, fa = 0., f(0.)
+    for q in range(1, 401):
+        b = umax * q / 400
+        fb = f(b)
+        if fa * fb <= 0:
+            for _ in range(50):
+                m = (a + b) / 2
+                if fa * f(m) <= 0:
+                    b = m
+                else:
+                    a, fa = m, f(m)
+            return b
+        a, fa = b, fb
+    return None
+
+
+def construire(segs, r, z, warn=None):
+    """Enchaine les formes dans le plan (r, z), depart vers le haut.
+    cyl : L>0 monte, L<0 descend.  plat : L>0 vers l'exterieur, L<0
+    vers l'axe.  cone : angle a / axe.  arc : rayon |L|, angle balaye
+    a (+ tourne vers l'axe = bombe, - vers l'exterieur = creux) ;
+    inclinaison de depart 'inc' (deg / axe) sinon tangent.
+    Arret 'cut' = 'z' ou 'r' : la forme est coupee des qu'elle atteint
+    la hauteur ou le rayon 'cv' (la longueur / l'angle donne alors le
+    sens et la limite de recherche)."""
+    out, phi, s = [], math.pi / 2, 0.0
+    for k, g in enumerate(segs, 1):
+        t, L, a = g.get('t'), num(g.get('L')), num(g.get('a'))
+        cut, cv = g.get('cut') or '', num(g.get('cv'))
+        rho, sg, l = abs(L), (1 if a >= 0 else -1), abs(L)
+        if t == 'arc':
+            if str(g.get('inc', '')).strip():
+                phi = math.radians(90 - num(g.get('inc')))
+            if cut and not a:
+                a = 360.                      # recherche sur un tour
+            l = rho * math.radians(abs(a))
+        else:
+            sg = 0
+            phi = math.radians({'cyl': 90, 'plat': 0}.get(t, 90 - a)
+                               + (180 if L < 0 else 0))
+        c = dict(r=r, z=z, phi=phi, rho=rho, sg=sg, l=l, s=s, k=k, g=g)
+        if cut in ('z', 'r') and (t != 'arc' or rho > E):
+            u = couper(c, cut, cv, l if t == 'arc' else 1e5)
+            if u is None:
+                if warn is not None:
+                    warn.append('forme %d : %s = %g jamais atteint'
+                                % (k, cut, cv))
+            else:
+                c['l'] = u
+        out.append(c)
+        r, z, phi = point(c, c['l'])
+        if t == 'arc':
+            phi = c['phi'] + (sg * c['l'] / rho if rho > E
+                              else math.radians(a))
+        c['pf'] = phi                         # direction en fin de forme
+        s += c['l']
+    return out
+
+
+def trace(tron):
+    """Polyligne du profil (r, z) pour la vue en coupe."""
+    pts = []
+    for c in tron:
+        n = 2 + (int(c['l'] / max(c['rho'], E) * 20) if c['sg'] else 0)
+        pts += [[round(v, 4) for v in point(c, c['l'] * q / (n - 1))[:2]]
+                for q in range(n)]
+    return pts
+
+
+NB = r'-?\d+(?:\.\d+)?'
+PLAGE = re.compile(r'(%s)(?:-(%s))?' % (NB, NB))
+LISTE = re.compile(r'%s(?:-%s)?(?:,%s(?:-%s)?)*' % ((NB,) * 4))
+
+
+def lire_regles(txt):
+    """Une ligne = une regle. Une bille est supprimee si elle remplit
+    TOUTES les conditions d'au moins une ligne. Conditions possibles :
+      R2,5-7  rangees           C1-4    billes (rang dans la rangee)
+      A30-90  angle en degres   Z10-20  hauteur du centre (mm)
+      F2      forme n.2 du profil
+      K3      1 rangee sur 3 (3,6,9..) ; K3+1 -> rangees 1,4,7..
+      J2      1 bille sur 2 dans chaque rangee (meme syntaxe que K)
+    Tout ce qui suit # est un commentaire."""
+    regles, err = [], []
+    for no, ligne in enumerate(txt.splitlines(), 1):
+        r = {}
+        for tok in ligne.split('#')[0].upper().split():
+            k, v = tok[0], tok[1:]
+            m = re.fullmatch(r'(\d+)(?:\+(\d+))?', v)
+            if k in 'KJ' and m and int(m.group(1)) > 0:
+                r[k] = (int(m.group(1)), int(m.group(2) or 0))
+            elif k in 'RCAZF' and LISTE.fullmatch(v):
+                r[k] = [(float(a), float(b or a))
+                        for a, b in PLAGE.findall(v)]
+            else:
+                err.append('ligne %d : "%s" non compris' % (no, tok))
+        if r:
+            regles.append(r)
+    return regles, err
+
+
+def dans(v, plages, angle=False):
+    """v est-il dans une des plages ? (angles : gere le passage 360/0)"""
+    for a, b in plages:
+        if angle:
+            if abs(b - a) >= 360 - E:
+                return True
+            a, b = a % 360, b % 360
+            if a > b and (v >= a - E or v <= b + E):
+                return True
+        else:
+            a, b = min(a, b), max(a, b)
+        if a - E <= v <= b + E:
+            return True
+    return False
+
+
+def touche(regle, v):
+    """La bille v = {'R','C','A','Z','F'} remplit-elle la regle ?"""
+    for k, c in regle.items():
+        if k in 'KJ':
+            x = v['R' if k == 'K' else 'C']
+            if x % c[0] != c[1] % c[0]:
+                return False
+        elif not dans(v[k], c, k == 'A'):
+            return False
+    return True
+
+
+# ==== SECTION 2/5 : OPTIMISATION (maximum de billes) =================
+def centres(tron, e, h):
+    """Courbe parcourue par les centres des billes (profil decale de e
+    le long de la normale), echantillonnee tous les h mm, coins
+    saillants arrondis. Renvoie [(r, z, s, forme)] et le s de debut de
+    chaque forme."""
+    C, debuts, phi = [], [], None
+
+    def ajoute(r, z, k):
+        s = C[-1][2] + math.hypot(r - C[-1][0], z - C[-1][1]) if C else 0.
+        C.append((r, z, s, k))
+
+    def tourne(r, z, p0, dp, k):          # arc de rayon |e| sur un coin
+        if dp * e > E:
+            n = int(abs(dp * e) / h) + 2
+            for q in range(1, n):
+                f = p0 + dp * q / n
+                ajoute(r + e * math.sin(f), z - e * math.cos(f), k)
+    for c in tron:
+        if phi is not None:
+            tourne(c['r'], c['z'], phi,
+                   (c['phi'] - phi + math.pi) % (2 * math.pi) - math.pi,
+                   c['k'])
+        debuts.append(C[-1][2] if C else 0.)
+        if c['sg'] and c['rho'] < E:          # arc de rayon nul = coin
+            tourne(c['r'], c['z'], c['phi'], c['pf'] - c['phi'], c['k'])
+        else:
+            lc = c['l'] * (1 + abs(e) / c['rho'] if c['sg'] else 1)
+            n = int(lc / h) + 1
+            for q in range(n + 1):
+                r, z, ph = point(c, c['l'] * q / n)
+                ajoute(r + e * math.sin(ph), z - e * math.cos(ph), c['k'])
+        phi = c['pf']
+    return C, debuts
+
+
+def dist_profil(tron, r, z):
+    """Distance (plan r, z) entre un centre de bille et le profil."""
+    dm = float('inf')
+    for c in tron:
+        for u in (0, c['l']):                 # extremites
+            pr, pz, _ = point(c, u)
+            dm = min(dm, math.hypot(r - pr, z - pz))
+        if c['l'] < E:
+            continue
+        if c['sg'] and c['rho'] > E:          # arc : projection angulaire
+            sg, rho, p0 = c['sg'], c['rho'], c['phi']
+            vr = r - c['r'] + sg * rho * math.sin(p0)
+            vz = z - c['z'] - sg * rho * math.cos(p0)
+            p = math.atan2(sg * vr, -sg * vz)
+            if (sg * (p - p0)) % (2 * math.pi) * rho <= c['l'] + E:
+                dm = min(dm, abs(math.hypot(vr, vz) - rho))
+        else:                                 # segment : projection
+            u = (r - c['r']) * math.cos(c['phi']) + \
+                (z - c['z']) * math.sin(c['phi'])
+            if 0 <= u <= c['l']:
+                pr, pz, _ = point(c, u)
+                dm = min(dm, math.hypot(r - pr, z - pz))
+    return dm
+
+
+def m_max(r, g):
+    """Nombre maxi de billes sur un cercle de rayon r (corde >= g)."""
+    if r < E or g >= 2 * r:
+        return 1
+    return max(1, int(math.pi / math.asin(g / (2 * r)) + 1e-9))
+
+
+def ecart(A, B):
+    """Distance mini entre billes de deux rangees regulieres A et B
+    (r, z, m, phase) : l'ecart angulaire mini vaut au plus pi/ppcm."""
+    pas = 2 * math.pi / (A[2] * B[2] // math.gcd(A[2], B[2]))
+    t = (A[3] - B[3]) % pas
+    dl = min(t, pas - t)
+    return math.sqrt(max(0., A[0] ** 2 + B[0] ** 2 + (A[1] - B[1]) ** 2
+                         - 2 * A[0] * B[0] * math.cos(dl)))
+
+
+def angles(phi, m, a0, span):
+    """Angles (deg) d'une rangee reguliere, limites au secteur."""
+    out = []
+    for j in range(m):
+        t = math.degrees(phi + 2 * math.pi * j / m) % 360
+        if span >= 360 - E or (t - a0) % 360 <= span + E:
+            out.append(t)
+    return out
+
+
+def optimiser(tron, e, g, a0, span, marge, chk, P, essais=5):
+    """Glouton multi-departs : on avance le long de la courbe des
+    centres ; pour chaque nouvelle rangee on teste plusieurs nombres de
+    billes (maxi, maxi-1, maxi-2, meme nombre que la rangee d'avant) et
+    on garde celui qui donne le plus de billes par mm d'avancee. La
+    phase de chaque rangee est decalee au mieux (quinconce optimale).
+    Contraintes : centres a g mm au moins (g = diametre + jeu), bille
+    hors matiere si chk (verifie dans le plan de coupe r, z)."""
+    h = g / 25
+    C, debuts = centres(tron, e, h)
+
+    def nb(R):                                # billes dans le secteur
+        return R[2] if span >= 360 - E else len(angles(R[3], R[2], a0,
+                                                        span))
+    S = [c[2] for c in C]
+    aire = sum(math.pi * abs(a[0] + b[0]) * (b[2] - a[2])
+               for a, b in zip(C, C[1:])) * min(span, 360) / 360
+    if aire / (0.866 * g * g) > MAXB:         # estimation avant calcul
+        raise Trop()
+    fin, ea = S[-1] - marge, abs(e)
+    tol = h * h / (2 * ea) + 1e-6 if ea > E else 0  # fleche des cordes
+
+    def pos(s):
+        i = min(max(bisect.bisect_left(S, s), 1), len(S) - 1)
+        a, b = C[i - 1], C[i]
+        f = 0 if b[2] - a[2] < E else (s - a[2]) / (b[2] - a[2])
+        return a[0] + f * (b[0] - a[0]), a[1] + f * (b[1] - a[1]), b[3]
+
+    def essai(depart):
+        rangs, grille = [], {}
+
+        def phase(m):
+            if not rangs:
+                return math.radians(a0)
+            A = rangs[-1]
+            return A[3] + math.pi / (m * A[2] // math.gcd(m, A[2]))
+
+        def ok(r, z, m):
+            if r < -E or m > m_max(r, g) or \
+                    (chk and dist_profil(tron, r, z) < ea - tol):
+                return False
+            X, Z, R = int(math.floor(r / g)), int(math.floor(z / g)), \
+                (r, z, m, phase(m))
+            return all(ecart(R, B) >= g - 1e-9 for i in (-1, 0, 1)
+                       for j in (-1, 0, 1)
+                       for B in grille.get((X + i, Z + j), ()))
+
+        def cherche(s, choix):                # 1re position valide
+            avant = None
+            while s <= fin + E:
+                veille(P)
+                r, z, k = pos(s)
+                m = choix(r)
+                if m >= 1 and ok(r, z, m):
+                    if avant is not None:     # affinage par dichotomie
+                        lo = avant
+                        for _ in range(12):
+                            mi = (lo + s) / 2
+                            if ok(*pos(mi)[:2], m):
+                                s = mi
+                            else:
+                                lo = mi
+                    r, z, k = pos(s)
+                    return (r, z, m, phase(m), s, k)
+                avant, s = s, s + h
+            return None
+        choix = [lambda r: m_max(r, g), lambda r: m_max(r, g) - 1,
+                 lambda r: m_max(r, g) - 2,
+                 lambda r: rangs[-1][2] if rangs else 0]
+        R = cherche(depart, choix[0])
+        while R:
+            rangs.append(R)
+            grille.setdefault((int(math.floor(R[0] / g)),
+                               int(math.floor(R[1] / g))), []).append(R)
+            best = None
+            for ch in choix:
+                N = cherche(R[4] + h / 5, ch)
+                if N:
+                    sc = nb(N) / (N[4] - R[4])
+                    if best is None or sc > best[0] + E:
+                        best = (sc, N)
+            R = best and best[1]
+        return rangs
+    meilleur = max((essai(marge + q * g / essais) for q in range(essais)),
+                   key=lambda L: sum(nb(R) for R in L))
+    return [(R[0], R[1], R[4], R[5], angles(R[3], R[2], a0, span))
+            for R in meilleur], debuts
+
+
+# ==== SECTION 3/5 : CALCUL DES BILLES ET FICHIER .PTS ================
+def nervures(P):
+    """Nervures : bandes verticales d'epaisseur t, repetees n fois sur le
+    tour a partir de l'angle a, entre z1 et z2 (vide = toute la piece),
+    avec un jeu j autour. Renvoie [(angle, demi-epaisseur, z1, z2, j)]."""
+    out = []
+    for g in P.get('nerv') or []:
+        t, n = num(g.get('t')), int(num(g.get('n')))
+        if t <= 0 or n <= 0:
+            continue
+        z1 = num(g['z1']) if str(g.get('z1', '')).strip() else -1e18
+        z2 = num(g['z2']) if str(g.get('z2', '')).strip() else 1e18
+        for q in range(n):
+            out.append((num(g.get('a')) + 360 * q / n, t / 2, min(z1, z2),
+                        max(z1, z2), max(num(g.get('j')), 0)))
+    return out
+
+
+def sur_nervure(rc, t, zc, d, nerv):
+    """La bille (rayon des centres rc, angle t, hauteur zc) touche-t-elle
+    une nervure ? Distance du centre au pave de la nervure < d/2 + jeu."""
+    for a, h, z1, z2, j in nerv:
+        da = math.radians((t - a + 180) % 360 - 180)
+        lat = rc * abs(math.sin(da)) if math.cos(da) > 0 else rc
+        dx, dz = max(0., lat - h), max(0., z1 - zc, zc - z2)
+        if dx * dx + dz * dz < (d / 2 + j) ** 2 - E:
+            return True
+    return False
+
+
+# Permutation circulaire (repere direct conserve) selon l'axe choisi
+AXES = {'Z': lambda x, y, z: (x, y, z), 'X': lambda x, y, z: (z, x, y),
+        'Y': lambda x, y, z: (y, z, x)}
+VOISINS = [(a, b, c) for a in (-1, 0, 1) for b in (-1, 0, 1)
+           for c in (-1, 0, 1)]
+
+
+def contacts(pts, d):
+    """Nombre de chevauchements et distance mini entre centres
+    (grille 3D de pas 2d : on ne compare que les cases voisines)."""
+    grille, n, dmin = {}, 0, None
+    for p in pts:
+        k = tuple(int(math.floor(q / (2 * d))) for q in p)
+        for dk in VOISINS:
+            for o in grille.get(tuple(a + b for a, b in zip(k, dk)), ()):
+                l = math.sqrt(sum((a - b) ** 2 for a, b in zip(p, o)))
+                dmin = l if dmin is None else min(dmin, l)
+                n += l < d - E
+        grille.setdefault(k, []).append(p)
+    return n, dmin
+
+
+def calcul(P):
+    """Une bille = [rangee, numero, angle, s, hauteur, rayon, etat,
+    X, Y, Z, forme]. Etat : 0 gardee, 1 enlevee par regle,
+    2 enlevee au clic, 3 remise au clic, 4 enlevee par une nervure."""
+    def g(k):
+        return num(P.get(k))
+    d, pt, a0 = g('d'), g('pt'), g('a0')
+    if d <= 0 or not P.get('segs'):
+        return {'billes': [], 'err': ['diametre > 0 et 1 forme minimum']}
+    span = min(g('span') or 360, 360)
+    plein = span >= 360 - E
+    e = (d / 2 - g('p')) * (-1 if P.get('side') == 'int' else 1)
+    regles, err = lire_regles(P.get('regles', ''))
+    warn, rangs, info = [], [], ''
+    tron = construire(P['segs'], g('r0'), g('z0'), warn)
+    if P.get('mode') == 'opt':               # placement optimise
+        rangs, debuts = optimiser(tron, e, d + max(g('jeu'), 0), a0, span,
+                                  max(g('marge'), 0), d / 2 - g('p') > E,
+                                  P)
+        info = 'Optimisation : %d rangees, jeu mini impose %.3g mm' % (
+            len(rangs), max(g('jeu'), 0))
+    else:                                     # placement manuel
+        debuts, der, tot = [c['s'] for c in tron], None, 0
+        for c in tron:
+            G = c['g']
+            nr, ps, s0 = int(num(G.get('nr'))), num(G.get('ps')), \
+                num(G.get('s0'))
+            if nr <= 0:                       # remplir toute la forme
+                nr = int(math.floor((c['l'] - s0) / ps + E)) + 1 \
+                    if ps > 0 else 1
+            for u in (s0 + q * ps for q in range(nr)):
+                if u < -E or u > c['l'] + E:
+                    warn.append('forme %d : rangee hors forme ignoree'
+                                % c['k'])
+                    continue
+                r, z, ph = point(c, u)
+                rc, zc = r + math.sin(ph) * e, z - math.cos(ph) * e
+                if der and abs(rc - der[0]) + abs(zc - der[1]) < 1e-4:
+                    continue                  # deja posee (jonction)
+                der = (rc, zc)
+                if rc <= E:
+                    warn.append('forme %d : rayon <= 0 ignore' % c['k'])
+                    continue
+                m = int(num(G.get('n')))
+                if m <= 0:                    # nb de billes auto
+                    m = int(2 * math.pi * rc * span / 360 // pt) + \
+                        (not plein) if pt > 0 else 1
+                m = max(m, 1)
+                tot = tot + m if rangs else m
+                if tot > MAXB:
+                    raise Trop()
+                da = 360 / m if plein else span / max(m - 1, 1)
+                t0 = a0 + (da / 2 if P.get('q') and len(rangs) % 2 else 0)
+                rangs.append((rc, zc, c['s'] + u, c['k'],
+                              [(t0 + j * da) % 360 for j in range(m)]))
+    man, billes, nerv, nn = set(P.get('man', [])), [], nervures(P), 0
+    if sum(len(R[4]) for R in rangs) > MAXB:
+        raise Trop()
+    proj_axe = AXES.get(P.get('axe'), AXES['Z'])
+    for i, (rc, zc, s, k, ang) in enumerate(rangs, 1):
+        veille(P)
+        for j, t in enumerate(ang, 1):
+            v = {'R': i, 'C': j, 'A': t, 'Z': zc, 'F': k}
+            st = int(any(touche(rg, v) for rg in regles))
+            if '%d:%d' % (i, j) in man:
+                st = 3 if st else 2
+            if nerv and sur_nervure(rc, t, zc, d, nerv):
+                st, nn = 4, nn + 1            # sous une nervure
+            a = math.radians(t)
+            xyz = proj_axe(rc * math.cos(a), rc * math.sin(a), zc)
+            billes.append([i, j, round(t, 4), round(s, 4), round(zc, 4),
+                           round(rc, 4), st] + [round(w, 6) for w in xyz]
+                          + [k])
+    pts = [b[7:10] for b in billes if b[6] in (0, 3)]
+    n, dmin = contacts(pts, d)
+    if nerv:
+        info += ('\n' if info else '') + '%d nervure(s) : %d billes ' \
+            'enlev\u00e9es' % (len(nerv), nn)
+    if len(pts) > 30000:
+        warn.append('plus de 30000 points : limite d\'import Creo')
+    return {'billes': billes, 'err': err, 'warn': sorted(set(warn)),
+            'info': info, 'chev': n,
+            'jeu': None if dmin is None else round(dmin - d, 4),
+            'prof': trace(tron), 'bornes': [[round(c['r'], 4),
+            round(c['z'], 4), round(s, 4)] for c, s in zip(tron, debuts)]}
+
+
+def contact(P):
+    """Calculateur : deux billes de diametre d (+ jeu j) qui se touchent,
+    centres sur un cercle de rayon R. N optionnel (billes par rangee)."""
+    d, R, j, N = (num(P.get(k)) for k in ('d', 'R', 'j', 'N'))
+    g, N = d + max(j, 0), int(N)
+    if d <= 0 or R <= 0:
+        return {'err': 'Diam\u00e8tre et rayon des centres doivent \u00eatre > 0.'}
+    if g > 2 * R:
+        return {'err': 'Deux billes ne tiennent pas sur ce cercle : il faut'
+                ' un rayon des centres d\'au moins %.4g mm.' % (g / 2)}
+    th = 2 * math.degrees(math.asin(g / (2 * R)))   # angle au contact
+    nmax = m_max(R, g)
+    n = N if N > 0 else nmax
+
+    def corde(k):
+        return 2 * R * math.sin(math.pi / k) if k > 1 else float('inf')
+    res = [['Angle entre 2 billes qui se touchent', th, '\u00b0'],
+           ['Billes maxi sur ce cercle', nmax, ''],
+           ['Pas angulaire avec %d billes' % nmax, 360 / nmax, '\u00b0'],
+           ['Jeu r\u00e9el entre billes avec %d billes' % nmax,
+            corde(nmax) - d, 'mm'],
+           ['Rayon des centres pour %d billes jointives' % (nmax + 1),
+            g / (2 * math.sin(math.pi / (nmax + 1))), 'mm']]
+    if N > 0:
+        res += [['Rayon des centres pour %d billes jointives' % N,
+                 g / (2 * math.sin(math.pi / N)) if N > 1 else 0, 'mm'],
+                ['Jeu entre billes avec %d billes sur R' % N,
+                 corde(N) - d, 'mm']]
+    dq = 2 * R * math.sin(math.pi / (2 * n))        # decalage en quinconce
+    res += [['Pas entre 2 rang\u00e9es align\u00e9es qui se touchent', g, 'mm'],
+            ['Pas entre 2 rang\u00e9es en quinconce (%d billes)' % n,
+             math.sqrt(max(0., g * g - dq * dq)), 'mm']]
+    if N > nmax:
+        res.append(['Attention : %d billes se chevauchent sur ce cercle'
+                    % N, None, ''])
+    return {'res': [[t, None if v is None else round(v, 4), u]
+                    for t, v, u in res]}
+
+
+def fichier_pts(res):
+    """Fichier .pts : 'X Y Z' par ligne, billes gardees uniquement.
+    Creo : Point > Offset Coordinate System > repere > Import."""
+    return ''.join('%.6f %.6f %.6f\n' % tuple(b[7:10])
+                   for b in res['billes'] if b[6] in (0, 3))
+
+
+# ==== SECTION 4/5 : SERVEUR LOCAL (pilotage depuis la page) ==========
+DERNIER = {'res': None, 'nom': 'billes'}
+VERROU = threading.Lock()
+
+
+def lire_texte(chemin):
+    """Lit un fichier texte quel que soit l'encodage choisi a
+    l'enregistrement (UTF-8, UTF-8 avec BOM, UTF-16 du Bloc-notes, ANSI)."""
+    with open(chemin, 'rb') as fi:
+        brut = fi.read()
+    if brut[:2] in (b'\xff\xfe', b'\xfe\xff'):
+        return brut.decode('utf-16')
+    try:
+        return brut.decode('utf-8-sig')
+    except UnicodeDecodeError:
+        return brut.decode('cp1252', 'replace')
+
+
+class Serveur(ThreadingMixIn, HTTPServer):
+    """Une requete = un fil : une connexion ouverte d'avance par le
+    navigateur (Chrome, Edge) ne peut plus bloquer tout le programme."""
+    daemon_threads = True
+    allow_reuse_address = (os.name != 'nt')  # evite les collisions sous Windows
+
+    def handle_error(self, request, adresse):
+        x = sys.exc_info()[1]
+        if not isinstance(x, (ConnectionError, OSError)):
+            print('[billes] erreur : %s: %s' % (type(x).__name__, x))
+
+
+class Page(BaseHTTPRequestHandler):
+    timeout = 20                             # connexion muette : coupee
+
+    def log_message(self, fmt, *a):
+        print('[billes] ' + (fmt % a))
+
+    def envoi(self, txt, typ='application/json', nom=None):
+        data = txt.encode('utf-8')
+        self.send_response(200)
+        self.send_header('Content-Type', typ + '; charset=utf-8')
+        if nom:
+            self.send_header('Content-Disposition',
+                             'attachment; filename="%s"' % nom)
+        self.send_header('Content-Length', str(len(data)))
+        self.send_header('Cache-Control', 'no-store')
+        self.end_headers()
+        try:
+            self.wfile.write(data)
+        except (ConnectionError, OSError):   # page fermee ou rechargee
+            pass
+
+    def do_GET(self):                        # page ou telechargement
+        chemin = self.path.split('?', 1)[0]
+        if chemin == '/favicon.ico':
+            self.send_response(204)
+            self.end_headers()
+            return
+        if chemin == '/ping':                # diagnostic
+            return self.envoi(json.dumps({'ok': True, 'version': VERSION,
+                                          'python': sys.version.split()[0]}))
+        if chemin == '/guide':               # mini manuel pour l'IA
+            try:                             # fichier perso s'il existe
+                txt = lire_texte(GUIDE)
+            except OSError:
+                txt = MANUEL
+            return self.envoi(txt, 'text/markdown')
+        if chemin == '/dl/pts':
+            return self.envoi(fichier_pts(DERNIER['res']) if DERNIER['res']
+                              else '', 'text/plain', DERNIER['nom'] + '.pts')
+        self.envoi(PAGE, 'text/html')        # page incluse (section 5)
+
+    def do_POST(self):                       # /calc /export /stop
+        try:                                 # toujours une reponse JSON
+            self.traiter()
+        except Exception as x:
+            print('[billes] erreur sur %s : %s: %s' % (self.path,
+                                                        type(x).__name__, x))
+            self.envoi(json.dumps({'billes': [], 'err': [
+                'Erreur du programme Python : %s: %s' % (type(x).__name__,
+                                                         x)]}))
+
+    def traiter(self):
+        chemin = self.path.split('?', 1)[0]
+        n = int(self.headers.get('Content-Length') or 0)
+        brut = self.rfile.read(n).decode('utf-8', 'replace') if n else ''
+        P = json.loads(brut or '{}')
+        if chemin == '/contact':
+            self.envoi(json.dumps(contact(P)))
+            return
+        if chemin == '/stop':
+            self.envoi('{}')
+            threading.Thread(target=self.server.shutdown).start()
+            return
+        with VERROU:
+            ETAT['n'] += 1                   # les calculs plus anciens
+            P['_n'] = ETAT['n']              # s'arretent d'eux-memes
+        try:
+            res = calcul(P)
+        except Abandon:
+            return self.envoi('{"abandon": true}')
+        except Trop:
+            res = {'billes': [], 'err': ['Plus de %d billes : augmente le '
+                   'diam\u00e8tre ou r\u00e9duis la pi\u00e8ce.' % MAXB]}
+        except Exception as x:
+            print('[billes] erreur de calcul : %s: %s' % (type(x).__name__, x))
+            res = {'billes': [], 'err': ['erreur de calcul : %s' % x]}
+        nom = re.sub(r'[^\w-]', '_', P.get('nom') or 'billes')
+        DERNIER.update(res=res, nom=nom)
+        if chemin == '/export' and res.get('billes'):
+            contenu = fichier_pts(res)
+            if contenu:
+                os.makedirs(DOSSIER, exist_ok=True)
+                res['fichier'] = os.path.join(DOSSIER, nom + '.pts')
+                with open(res['fichier'], 'w', encoding='utf-8') as fo:
+                    fo.write(contenu)
+        self.envoi(json.dumps(res))
+
+
+def arrete_ancien(port):
+    """Si un ancien billes.py occupe deja le port, on lui demande de
+    s'arreter, pour que la page ne parle jamais a une vieille version."""
+    with socket.socket() as so:
+        so.settimeout(0.5)
+        if so.connect_ex(('127.0.0.1', port)) != 0:
+            return                           # port libre
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        req = urllib.request.Request(
+            'http://127.0.0.1:%d/stop' % port, data=b'{}', method='POST')
+        opener.open(req, timeout=3).read()
+        print('Ancienne instance de billes.py arretee (port %d).' % port)
+    except Exception:
+        print('Le port %d est occupe par un programme qui ne repond pas ;'
+              ' on prend le suivant.' % port)
+        return
+    time.sleep(0.8)
+
+
+def main():
+    if sys.version_info < (3, 6):
+        raise SystemExit('Il faut Python 3.6 ou plus recent (ici %s).'
+                         % sys.version.split()[0])
+    arrete_ancien(8765)
+    srv = None
+    for port in range(8765, 8800):           # 1er port libre
+        try:
+            srv = Serveur(('127.0.0.1', port), Page)
+            break
+        except OSError:
+            pass
+    if srv is None:
+        raise SystemExit('Erreur : aucun port libre entre 8765 et 8799.')
+    url = 'http://127.0.0.1:%d' % port
+    print('billes.py %s - Python %s - dossier %s'
+          % (VERSION, sys.version.split()[0], ICI))
+    print('Interface : %s' % url)
+    print('La page s\'ouvre toute seule ; sinon, copier cette adresse dans '
+          'le navigateur.')
+    print('Laisser cette fenetre ouverte. Arret : bouton "Quitter" de la '
+          'page ou Ctrl+C.')
+
+    def ouvre():
+        try:
+            webbrowser.open(url)
+        except Exception:
+            pass
+    threading.Timer(0.5, ouvre).start()
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    srv.server_close()
+    print('Programme arrete.')
+
+
+def lancer():
+    """Lance main() ; en cas de probleme la fenetre reste ouverte pour
+    lire le message (utile quand on lance par double-clic)."""
+    try:
+        main()
+    except KeyboardInterrupt:
+        pass
+    except BaseException as x:
+        if isinstance(x, SystemExit) and not isinstance(x.code, str):
+            raise
+        if isinstance(x, SystemExit):
+            print(x.code)
+        else:
+            import traceback
+            traceback.print_exc()
+        try:
+            input('\nProbleme au lancement (message ci-dessus). '
+                  'Entree pour fermer...')
+        except Exception:
+            pass
+        sys.exit(1)
+
+
+# ==== SECTION 5/5 : PAGE WEB ET MINI MANUEL (inclus) =================
+# Le texte ci-dessous est la page affichee dans le navigateur, puis le
+# mini manuel envoye a l'assistant IA. Modifiable avec un editeur de
+# texte (garder les ''' qui l'entourent).
+
+MANUEL = r'''# Mini manuel de billes.py (pour l'assistant IA)
+
+Tu aides un utilisateur de billes.py, un outil qui place des billes sur une
+pièce de révolution et exporte leurs centres pour Creo (.pts). Tu reçois
+ci-dessous l'état de la pièce (bilan, rangées, réglages en JSON) puis la
+demande. Réponds en français, brièvement, puis donne UNIQUEMENT les blocs
+utiles parmi les deux suivants. L'utilisateur colle ta réponse dans l'outil,
+qui applique ces blocs et ignore le reste du texte.
+
+## Bloc ```regles : ajoute des règles de suppression
+
+Une ligne = une règle. Une bille est enlevée si elle remplit TOUTES les
+conditions d'une ligne ; les lignes s'additionnent. `#` = commentaire.
+
+| Code     | Sens                                                        |
+|----------|-------------------------------------------------------------|
+| R2,5-7   | rangées 2 et 5 à 7 (numérotées de bas en haut)              |
+| C1-4     | billes 1 à 4 dans la rangée                                 |
+| A30-90   | angle de 30 à 90° (A350-10 passe par 0°)                    |
+| Z10-20   | hauteur du centre de 10 à 20 mm                             |
+| F2       | forme n°2 du profil (F1 = tout en bas)                      |
+| K3       | une rangée sur 3 (3, 6, 9…) ; K3+1 → rangées 1, 4, 7…       |
+| J2       | une bille sur 2 dans chaque rangée (même syntaxe que K)     |
+
+Exemple :
+```regles
+F1 K2        # une rangée sur deux sur la forme 1
+Z40-999      # rien au-dessus de 40 mm
+```
+Préfère Z et F à R : les numéros de rangée changent si le profil change.
+
+## Bloc ```json : change des réglages
+
+Objet JSON avec seulement les clés à changer :
+
+- `d` diamètre des billes (mm) ; `p` enfoncement en rainure (mm)
+- `side` : "ext" (extérieur) ou "int" (alésage)
+- `mode` : "man" (manuel) ou "opt" (optimisé, maximum de billes)
+- `jeu` jeu mini entre billes, `marge` marge aux extrémités (mode opt, mm)
+- `pt` pas visé entre billes d'une rangée (mode man, mm) ; `q` true/false
+  rangées en quinconce (mode man)
+- `a0` angle de départ (°), `span` secteur couvert (°, 360 = tour complet)
+- `axe` : "Z", "X" ou "Y" (axe de révolution dans Creo) ; `nom` du fichier
+- `r0`, `z0` : rayon et hauteur du départ du profil (bas de la pièce)
+- `segs` : liste COMPLÈTE des formes du profil, de bas en haut. Chaque
+  forme : `t` ("cyl", "arc", "plat", "cone"), `L` (longueur ; rayon pour un
+  arc), `a` (angle : cône = angle / axe, arc = angle balayé, + bombé vers
+  l'axe, − creux), options `cut` ("", "z" ou "r") et `cv` (valeur d'arrêt),
+  `inc` (inclinaison de départ d'un arc, vide = tangent), et en mode manuel
+  `nr` (rangées, vide = auto), `ps` (espacement mm), `s0` (début mm),
+  `n` (billes par rangée, vide = auto).
+  Cylindre : L > 0 monte, L < 0 descend. Zone plate : L > 0 vers
+  l'extérieur, L < 0 vers l'axe.
+- `nerv` : liste COMPLÈTE des nervures : `t` épaisseur (mm), `n` nombre
+  sur le tour, `a` angle de la 1re, `j` jeu (mm), `z1` `z2` hauteurs
+  (vide = toute la pièce).
+- `regles` (texte, remplace toutes les règles) ou `regles_ajout` (texte
+  ajouté aux règles existantes) ; `man` liste des clics "rangée:bille".
+
+Exemple :
+```json
+{"mode": "opt", "jeu": 0.2,
+ "segs": [{"t": "cyl", "L": 40}, {"t": "arc", "L": 10, "a": 90},
+          {"t": "plat", "L": -30}]}
+```
+
+Ne mets jamais de commentaires dans le JSON. Si la demande est ambiguë,
+pose une question au lieu de donner des blocs.
+'''
+
+PAGE = r'''<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Billes sur pièce de révolution</title>
+<style>
+:root{
+  --acier:#E2E6EA; --plan:#F7F8F9; --blanc:#FFFFFF; --encre:#1C2632;
+  --gris:#5D6A77; --trait:#C7CED6; --prusse:#1F4E79; --laiton:#A87A24;
+  --rouge:#B5302A;
+  --f:"Bahnschrift","DIN Alternate","DIN 2014","Roboto Condensed",
+      "Arial Narrow",Arial,sans-serif;
+  --m:"Cascadia Mono",Consolas,"SF Mono",Menlo,monospace;
+}
+*{box-sizing:border-box}
+html,body{height:100%}
+body{margin:0;font:14px/1.4 var(--f);color:var(--encre);
+  background:var(--acier);display:grid;
+  grid-template-columns:370px minmax(0,1fr);
+  font-variant-numeric:tabular-nums}
+button,input,select,textarea{font:inherit;color:inherit}
+:focus-visible{outline:2px solid var(--prusse);outline-offset:1px}
+
+/* ---------- colonne de réglages ---------- */
+aside{background:var(--plan);border-right:1px solid var(--trait);
+  display:flex;flex-direction:column;height:100vh;min-height:0}
+.entete{padding:15px 18px 0}
+h1{font-size:20px;font-weight:600;font-stretch:condensed;margin:0;
+  line-height:1.15}
+.sous{color:var(--gris);margin:2px 0 12px;font-size:13px}
+.onglets{display:flex;border-bottom:1px solid var(--trait);padding:0 10px}
+.onglets button{flex:1;border:0;background:none;cursor:pointer;
+  padding:8px 2px 7px;font-size:14px;color:var(--gris);
+  border-bottom:3px solid transparent;margin-bottom:-1px;white-space:nowrap}
+.onglets button:hover{color:var(--encre)}
+.onglets button[aria-selected=true]{color:var(--encre);font-weight:600;
+  border-bottom-color:var(--prusse)}
+.onglets .nb[hidden]{display:none}
+.onglets .nb{display:inline-block;min-width:17px;padding:0 5px;
+  margin-left:4px;border-radius:9px;background:var(--acier);
+  font-size:11px;font-weight:600;color:var(--gris);line-height:17px}
+.volet{flex:1;overflow:auto;padding:14px 18px 30px;min-height:0}
+.volet[hidden]{display:none}
+h3{font-size:13.5px;font-weight:600;margin:20px 0 6px;color:var(--encre)}
+h3:first-child{margin-top:2px}
+.aide{color:var(--gris);font-size:12.5px;margin:8px 0 0}
+details.aide summary{cursor:pointer;color:var(--prusse);list-style:none}
+details.aide summary::-webkit-details-marker{display:none}
+details.aide[open] summary{margin-bottom:6px}
+.err{color:var(--rouge);font-size:12.5px;margin:4px 0 0;
+  white-space:pre-line}
+.err:empty{display:none}
+
+/* bouton « i » et bulle d'explication */
+.info{display:inline-grid;place-items:center;width:17px;height:17px;
+  padding:0;margin-left:6px;border-radius:50%;border:1px solid var(--trait);
+  background:var(--blanc);color:var(--prusse);cursor:pointer;flex:none;
+  font:italic 700 11.5px/1 Georgia,"Times New Roman",serif;
+  vertical-align:1px}
+.info:hover,.info[aria-expanded=true]{background:var(--prusse);
+  border-color:var(--prusse);color:#fff}
+#pop{position:fixed;z-index:20;display:none;width:340px;max-width:calc(100vw
+  - 16px);background:var(--blanc);border:1px solid var(--trait);
+  border-left:3px solid var(--prusse);border-radius:3px;padding:10px 13px 11px;
+  box-shadow:0 8px 28px rgba(28,38,50,.18);font-size:13px;line-height:1.45}
+#pop h4{margin:0 0 6px;font-size:14px}
+#pop p{margin:0 0 7px}#pop p:last-child{margin:0}
+.lib{display:inline-flex;align-items:center}
+.lib label{cursor:pointer}
+.col{display:flex;flex-direction:column;gap:5px;padding:4px 0 8px;
+  font-size:13.5px}
+textarea.texte{font:13.5px/1.45 var(--f);min-height:70px}
+.boutons{display:flex;gap:8px;margin-top:8px}
+.volet a{color:var(--prusse)}
+
+/* une ligne de réglage : libellé à gauche, valeur à droite */
+.ligne{display:flex;align-items:center;justify-content:space-between;
+  gap:12px;min-height:36px;padding:3px 0;font-size:13.5px}
+.ligne+.ligne{border-top:1px solid #E6E9EC}
+.ligne>.in{width:118px;flex:none}
+.ligne>.seg{flex:none;min-width:150px}
+.in{display:flex;align-items:center;background:var(--blanc);
+  border:1px solid var(--trait);border-radius:3px;min-width:0}
+.in:focus-within{border-color:var(--prusse);
+  box-shadow:0 0 0 2px rgba(31,78,121,.15)}
+.in input,.in select{flex:1;min-width:0;width:100%;border:0;
+  background:none;font-size:14px;color:var(--encre);padding:5px 7px;
+  outline:none;text-align:right}
+.in select{text-align:left}
+.in input::placeholder{color:#9AA5B1}
+.in i{font-style:normal;color:var(--gris);padding-right:7px;
+  font-size:12px;white-space:nowrap}
+input[type=number]{-moz-appearance:textfield;appearance:textfield}
+input::-webkit-outer-spin-button,input::-webkit-inner-spin-button{
+  -webkit-appearance:none;margin:0}
+
+/* contrôle segmenté */
+.seg{display:flex;border:1px solid var(--trait);border-radius:3px;
+  overflow:hidden;background:var(--blanc)}
+.seg label{flex:1;position:relative;cursor:pointer}
+.seg input{position:absolute;opacity:0;inset:0;cursor:pointer}
+.seg span{display:block;text-align:center;padding:5px 9px;
+  font-size:13px;color:var(--gris);white-space:nowrap}
+.seg label+label span{border-left:1px solid var(--trait)}
+.seg input:checked+span{background:var(--prusse);color:#fff}
+.seg input:focus-visible+span{outline:2px solid var(--laiton);
+  outline-offset:-3px}
+.seg.large{width:100%;margin-bottom:4px}
+
+/* interrupteur */
+.inter{appearance:none;-webkit-appearance:none;width:34px;height:19px;
+  border-radius:10px;background:var(--trait);position:relative;
+  cursor:pointer;transition:background .15s;margin:0;flex:none}
+.inter::after{content:"";position:absolute;top:2px;left:2px;width:15px;
+  height:15px;border-radius:50%;background:#fff;transition:transform .15s}
+.inter:checked{background:var(--prusse)}
+.inter:checked::after{transform:translateX(15px)}
+
+/* mode optimisé : les réglages manuels s'effacent */
+.seulopt{display:none}
+.opt .seulopt{display:flex}
+.opt p.seulopt{display:block}
+.opt .sansopt{display:none}
+.opt .forme .man{opacity:.35;pointer-events:none}
+
+/* empilement des formes : le haut de la liste = le haut de la pièce */
+.pile{border:1px solid var(--trait);border-radius:4px;background:var(--blanc);
+  overflow:hidden}
+.forme{border-left:4px solid var(--z);padding:8px 9px 8px 9px}
+.forme+.forme{border-top:1px solid var(--trait)}
+.l1{display:flex;align-items:center;gap:7px}
+.num{font-weight:600;color:var(--z);min-width:22px;font-size:14px}
+.l1 select{flex:1;min-width:0;border:1px solid transparent;
+  border-radius:3px;background:none;font-size:14px;font-weight:600;
+  padding:2px 2px;cursor:pointer}
+.l1 select:hover,.l1 select:focus{border-color:var(--trait)}
+.outils{display:flex;flex:none}
+.outils button{border:0;background:none;color:var(--gris);cursor:pointer;
+  width:24px;height:24px;border-radius:3px;font-size:14px;line-height:1}
+.outils button:hover{background:var(--acier);color:var(--encre)}
+.outils button:disabled{opacity:.25;cursor:default;background:none}
+.l2{display:flex;align-items:center;flex-wrap:wrap;gap:6px 10px;
+  margin:6px 0 0 29px}
+.mini{display:flex;align-items:center;gap:5px;font-size:12.5px;
+  color:var(--gris)}
+.mini .in{width:86px}
+.mini .in input{padding:3px 6px;font-size:13.5px}
+.mini .in select{padding:3px 4px;font-size:13px}
+.plus{margin-left:auto;border:0;background:none;cursor:pointer;
+  color:var(--prusse);font-size:12.5px;padding:2px 0;white-space:nowrap}
+.plus b{font-weight:600}
+.det{display:grid;grid-template-columns:1fr 1fr;gap:7px 12px;
+  margin:8px 0 2px 29px;padding-top:8px;border-top:1px dashed var(--trait)}
+.det .mini{flex-direction:column;align-items:stretch;gap:2px;min-width:0}
+.det .mini .in{width:auto}
+.base{display:flex;align-items:center;flex-wrap:wrap;gap:6px 12px;
+  padding:8px 9px 9px 13px;background:#EEF1F4;
+  border-top:2px solid var(--encre)}
+.base .titre{font-size:12.5px;font-weight:600;width:100%}
+.ajout{width:100%;border:1px dashed var(--gris);background:none;
+  border-radius:3px;padding:6px;cursor:pointer;color:var(--gris);
+  margin-bottom:6px;font-size:13.5px}
+.ajout:hover{border-color:var(--prusse);color:var(--prusse)}
+.vide-liste{padding:12px;color:var(--gris);font-size:13px;text-align:center}
+
+/* règles */
+textarea{width:100%;min-height:80px;resize:vertical;
+  font:13px/1.5 var(--m);border:1px solid var(--trait);border-radius:3px;
+  padding:6px 8px;background:var(--blanc)}
+textarea:focus{border-color:var(--prusse);outline:none;
+  box-shadow:0 0 0 2px rgba(31,78,121,.15)}
+dl.syntaxe{display:grid;grid-template-columns:auto 1fr;gap:4px 10px;
+  margin:10px 0 0;font-size:12.5px;align-items:baseline}
+dl.syntaxe dt button{font:12.5px var(--m);border:1px solid var(--trait);
+  background:var(--blanc);border-radius:3px;padding:1px 6px;
+  cursor:pointer;color:var(--prusse)}
+dl.syntaxe dt button:hover{border-color:var(--prusse)}
+dl.syntaxe dd{margin:0;color:var(--gris)}
+
+/* calculateur de contact */
+table.res{width:100%;border-collapse:collapse;margin-top:10px;
+  font-size:13px}
+table.res td{padding:5px 0;border-top:1px solid var(--trait);
+  vertical-align:baseline}
+table.res td:last-child{text-align:right;font-weight:600;
+  white-space:nowrap;padding-left:10px}
+table.res tr.alerte td{color:var(--rouge);font-weight:600}
+.lien{border:0;background:none;color:var(--prusse);cursor:pointer;
+  padding:0;font-size:12.5px;text-decoration:underline}
+
+/* ---------- zone de travail ---------- */
+main{display:grid;height:100vh;min-height:0;padding:10px;gap:10px;
+  grid-template-columns:minmax(0,1fr) minmax(0,1fr);
+  grid-template-rows:auto minmax(0,1.15fr) minmax(0,1fr)}
+.barre{grid-column:1/3;display:flex;flex-wrap:wrap;align-items:center;
+  gap:6px 20px;background:var(--plan);border:1px solid var(--trait);
+  border-radius:3px;padding:9px 14px}
+.mesure b{display:block;font-size:21px;font-weight:600;line-height:1.1}
+.mesure span{font-size:12.5px;color:var(--gris)}
+.mesure.alerte b{color:var(--rouge)}
+.actions{margin-left:auto;display:flex;gap:6px;align-items:center}
+.btn{border:1px solid var(--trait);background:var(--blanc);
+  padding:7px 12px;border-radius:3px;cursor:pointer;font-size:13.5px;
+  text-decoration:none;color:var(--encre);white-space:nowrap}
+.btn:hover{border-color:var(--gris)}
+.btn:disabled{opacity:.45;cursor:default}
+.btn.prim{background:var(--prusse);border-color:var(--prusse);color:#fff;
+  font-weight:600}
+.btn.prim:hover{background:#173d60}
+.btn.discret{border-color:transparent;background:none;color:var(--gris)}
+#occupe{display:none;color:var(--gris);font-size:13px}
+.calcul #occupe{display:inline}
+.corps{transition:opacity .2s .35s}
+.calcul .corps{opacity:.55}
+#msg{flex-basis:100%;margin:0;color:var(--laiton);font-size:12.5px;
+  white-space:pre-line}
+#msg:empty{display:none}
+.panneau{background:var(--plan);border:1px solid var(--trait);
+  border-radius:3px;display:flex;flex-direction:column;min-height:0}
+.panneau header{display:flex;justify-content:space-between;gap:12px;
+  align-items:baseline;padding:7px 11px;border-bottom:1px solid var(--trait)}
+.panneau h2{font-size:15px;margin:0;font-weight:600}
+.panneau header small{color:var(--gris);font-size:12.5px;text-align:right}
+.corps{position:relative;flex:1;min-height:0}
+.corps canvas{position:absolute;inset:0;width:100%;height:100%;
+  display:block}
+#v3{cursor:grab}#v3:active{cursor:grabbing}
+#dev{cursor:crosshair}
+#p-dev{grid-column:1/3}
+.leg{display:inline-flex;align-items:center;gap:5px;margin-left:12px}
+.leg svg{flex:none}
+#bulle{position:fixed;pointer-events:none;background:var(--encre);
+  color:#fff;font-size:12.5px;padding:5px 8px;border-radius:3px;
+  display:none;z-index:9;white-space:nowrap}
+#erreur-js{position:fixed;left:0;right:0;top:0;z-index:30;padding:9px 14px;
+  background:var(--rouge);color:#fff;font-size:13.5px;font-weight:600}
+#toast{position:fixed;right:16px;bottom:16px;max-width:520px;
+  background:var(--encre);color:#fff;padding:10px 14px;border-radius:3px;
+  font-size:13.5px;opacity:0;transform:translateY(8px);
+  transition:opacity .2s,transform .2s;pointer-events:none;z-index:9}
+#toast.on{opacity:1;transform:none}
+.fin{display:grid;place-items:center;height:100vh;text-align:center;
+  grid-column:1/-1}
+.fin h2{font-size:22px;margin:0 0 6px}
+.fin p{color:var(--gris);margin:0}
+
+@media (max-width:980px){
+  body{grid-template-columns:1fr}
+  aside{border-right:0;border-bottom:1px solid var(--trait);height:auto}
+  .volet{overflow:visible}
+  main{height:auto;grid-template-columns:1fr;
+    grid-template-rows:auto 340px 340px 300px}
+  .barre,#p-dev{grid-column:1}
+}
+@media (prefers-reduced-motion:reduce){
+  *{transition:none!important}
+}
+</style>
+</head>
+<body>
+<!-- ===== ADRESSE DE L'ASSISTANT IA INTERNE (Open WebUI) =====
+     Écrire l'adresse entre les deux balises ci-dessous, sans guillemets.
+     Exemple :  <div id="lien-assistant" hidden>http://ia-interne:3000</div> -->
+<div id="lien-assistant" hidden></div>
+
+<aside>
+  <div class="entete">
+    <h1>Billes sur pièce de révolution</h1>
+    <p class="sous">Centres de billes pour Creo (.pts)</p>
+  </div>
+  <div class="onglets" role="tablist" aria-label="Réglages">
+    <button type="button" role="tab" id="o-piece" aria-controls="v-piece"
+      aria-selected="true">Pièce</button>
+    <button type="button" role="tab" id="o-billes" aria-controls="v-billes"
+      aria-selected="false">Billes</button>
+    <button type="button" role="tab" id="o-retraits"
+      aria-controls="v-retraits" aria-selected="false">Retraits<span
+      class="nb" id="nb-retraits" hidden></span></button>
+    <button type="button" role="tab" id="o-calc" aria-controls="v-calc"
+      aria-selected="false">Calcul</button>
+    <button type="button" role="tab" id="o-ia" aria-controls="v-ia"
+      aria-selected="false">IA</button>
+  </div>
+
+  <!-- ===== Pièce : le profil se lit de bas en haut, comme la pièce ===== -->
+  <section class="volet" id="v-piece" role="tabpanel" aria-labelledby="o-piece">
+    <h3>Profil de la pièce<button type="button" class="info" data-info="profil">i</button></h3>
+    <button type="button" class="ajout" id="ajout">Ajouter une forme en haut
+      de la pièce</button>
+    <div class="pile">
+      <div id="formes"></div>
+      <div class="base">
+        <span class="titre">Départ du profil (bas de la pièce)<button type="button" class="info" data-info="depart">i</button></span>
+        <label class="mini">Rayon<span class="in"><input type="number"
+          step="any" name="r0" value="50"><i>mm</i></span></label>
+        <label class="mini">Hauteur<span class="in"><input type="number"
+          step="any" name="z0" value="0"><i>mm</i></span></label>
+      </div>
+    </div>
+    <details class="aide">
+      <summary>Comment décrire le profil</summary>
+      Le profil part du point de départ et monte, forme après forme.
+      Cylindre : longueur positive pour monter, négative pour descendre.
+      Zone plate : positive vers l'extérieur, négative vers l'axe. Cône :
+      angle par rapport à l'axe. Arc : rayon, puis angle positif pour un
+      arrondi bombé, négatif pour un congé creux. « Options » permet de
+      couper une forme à une hauteur ou à un rayon, de faire partir un arc
+      avec une inclinaison donnée et de régler les rangées en mode manuel.
+    </details>
+  </section>
+
+  <!-- ===== Billes : taille, placement, export ===== -->
+  <section class="volet" id="v-billes" role="tabpanel" aria-labelledby="o-billes"
+    hidden>
+    <h3>Billes</h3>
+    <div class="ligne"><span class="lib"><label for="p-d">Diamètre</label><button type="button" class="info" data-info="d">i</button></span><span class="in"><input id="p-d" type="number"
+      step="any" name="d" value="6"><i>mm</i></span></div>
+    <div class="ligne"><span class="lib"><label for="p-p">Enfoncement en rainure</label><button type="button" class="info" data-info="p">i</button></span><span class="in"><input id="p-p"
+      type="number" step="any" name="p" value="0"><i>mm</i></span></div>
+    <div class="ligne"><span class="lib">Côté<button type="button" class="info" data-info="side">i</button></span>
+      <div class="seg" role="radiogroup" aria-label="Côté des billes">
+        <label><input type="radio" name="side" value="ext" checked>
+          <span>Extérieur</span></label>
+        <label><input type="radio" name="side" value="int">
+          <span>Alésage</span></label>
+      </div>
+    </div>
+
+    <h3>Placement<button type="button" class="info" data-info="mode">i</button></h3>
+    <div class="seg large" role="radiogroup" aria-label="Mode de placement">
+      <label><input type="radio" name="mode" value="man" checked>
+        <span>Manuel, forme par forme</span></label>
+      <label><input type="radio" name="mode" value="opt">
+        <span>Optimisé (maximum)</span></label>
+    </div>
+    <div class="ligne seulopt"><span class="lib"><label for="p-jeu">Jeu mini entre billes</label><button type="button" class="info" data-info="jeu">i</button></span><span class="in"><input id="p-jeu"
+      type="number" step="any" min="0" name="jeu" value="0.2"><i>mm</i>
+      </span></div>
+    <div class="ligne seulopt"><span class="lib"><label for="p-marge">Marge aux extrémités</label><button type="button" class="info" data-info="marge">i</button></span><span class="in"><input id="p-marge"
+      type="number" step="any" min="0" name="marge" value="0"><i>mm</i>
+      </span></div>
+    <div class="ligne sansopt"><span class="lib"><label for="p-pt">Pas entre billes (auto)</label><button type="button" class="info" data-info="pt">i</button></span><span class="in"><input id="p-pt"
+      type="number" step="any" name="pt" value="8"><i>mm</i></span></div>
+    <div class="ligne sansopt"><span class="lib"><label for="p-q">Rangées en quinconce</label><button type="button" class="info" data-info="q">i</button></span><input id="p-q" type="checkbox"
+      class="inter" name="q"></div>
+    <div class="ligne"><span class="lib"><label for="p-a0">Angle de départ</label><button type="button" class="info" data-info="a0">i</button></span><span class="in"><input id="p-a0" type="number"
+      step="any" name="a0" value="0"><i>°</i></span></div>
+    <div class="ligne"><span class="lib"><label for="p-span">Secteur couvert</label><button type="button" class="info" data-info="span">i</button></span><span class="in"><input id="p-span" type="number"
+      step="any" name="span" value="360"><i>°</i></span></div>
+    <p class="aide seulopt">L'optimiseur couvre tout le profil d'un seul
+      tenant et choisit lui-même les rangées, sans chevauchement ni bille
+      dans la matière. Les retraits s'appliquent ensuite.</p>
+
+    <h3>Export Creo<button type="button" class="info" data-info="exportc">i</button></h3>
+    <div class="ligne"><span class="lib">Axe de la pièce<button type="button" class="info" data-info="axe">i</button></span>
+      <div class="seg" role="radiogroup" aria-label="Axe de la pièce">
+        <label><input type="radio" name="axe" value="Z" checked>
+          <span>Z</span></label>
+        <label><input type="radio" name="axe" value="X"><span>X</span></label>
+        <label><input type="radio" name="axe" value="Y"><span>Y</span></label>
+      </div>
+    </div>
+    <div class="ligne"><span class="lib"><label for="p-nom">Nom du fichier</label><button type="button" class="info" data-info="nom">i</button></span><span class="in"><input id="p-nom" name="nom"
+      value="billes"><i>.pts</i></span></div>
+    <p class="aide">Dans Creo : Point, Offset Coordinate System, choisir le
+      repère, puis Import du fichier .pts.</p>
+  </section>
+
+  <!-- ===== Retraits : nervures et règles ===== -->
+  <section class="volet" id="v-retraits" role="tabpanel"
+    aria-labelledby="o-retraits" hidden>
+    <h3>Nervures<button type="button" class="info" data-info="nerv">i</button></h3>
+    <button type="button" class="ajout" id="ajout-nerv">Ajouter une
+      nervure</button>
+    <div class="pile" id="nervs"></div>
+    <p class="aide">Bandes verticales réparties sur le tour. Hauteur vide =
+      toute la pièce. Toute bille qui touche une nervure, jeu compris, est
+      enlevée.</p>
+
+    <h3>Règles de suppression<button type="button" class="info" data-info="regles">i</button></h3>
+    <textarea id="regles" spellcheck="false"
+      placeholder="Exemple : F1 K2 A0-90"></textarea>
+    <p class="err" id="regerr"></p>
+    <p class="aide">Une ligne par règle : une bille est enlevée si elle
+      remplit toutes les conditions de la ligne. Cliquer sur un code
+      l'insère.</p>
+    <dl class="syntaxe" id="syntaxe"></dl>
+  </section>
+
+  <!-- ===== Calcul : billes qui se touchent ===== -->
+  <section class="volet" id="v-calc" role="tabpanel" aria-labelledby="o-calc"
+    hidden>
+    <h3>Billes qui se touchent<button type="button" class="info" data-info="calc">i</button></h3>
+    <div id="calc">
+      <label class="ligne">Diamètre des billes<span class="in"><input
+        type="number" step="any" id="c-d" value="6"><i>mm</i></span></label>
+      <div class="ligne"><span class="lib"><label for="c-R">Rayon des centres</label><button type="button" class="info" data-info="c_R">i</button></span><span class="in"><input
+        type="number" step="any" id="c-R" value="53"><i>mm</i></span></div>
+      <label class="ligne">Jeu entre billes<span class="in"><input
+        type="number" step="any" min="0" id="c-j" value="0"><i>mm</i></span>
+        </label>
+      <div class="ligne"><span class="lib"><label for="c-N">Billes par rangée</label><button type="button" class="info" data-info="c_N">i</button></span><span class="in"><input
+        type="number" step="1" min="0" id="c-N" placeholder="maxi"></span>
+        </div>
+    </div>
+    <p class="aide"><button type="button" class="lien" id="c-piece">
+      Reprendre les valeurs de la pièce</button> (diamètre, jeu et rayon
+      des centres de la première rangée).</p>
+    <p class="err" id="c-err"></p>
+    <table class="res" id="c-res"></table>
+  </section>
+
+  <!-- ===== IA : assistant interne ===== -->
+  <section class="volet" id="v-ia" role="tabpanel" aria-labelledby="o-ia"
+    hidden>
+    <h3>Assistant IA interne<button type="button" class="info"
+      data-info="ia">i</button></h3>
+    <div class="col"><span class="lib"><label for="ia-url">Adresse du site</label><button
+      type="button" class="info" data-info="ia_url">i</button></span>
+      <span class="in"><input type="url" id="ia-url" style="text-align:left"
+      placeholder="http://ia.entreprise.local" autocomplete="url"></span>
+      </div>
+    <div class="ligne"><span class="lib"><label for="ia-modele">Modèle (facultatif)</label><button
+      type="button" class="info" data-info="ia_modele">i</button></span>
+      <span class="in" style="width:150px"><input id="ia-modele"
+      style="text-align:left" placeholder="par défaut"></span></div>
+    <label class="ligne">Joindre le mini manuel<input type="checkbox"
+      class="inter" id="ia-manuel" checked></label>
+    <label class="ligne">Discussion temporaire<input type="checkbox"
+      class="inter" id="ia-temp"></label>
+
+    <h3>Ta demande</h3>
+    <textarea id="ia-dem" class="texte" placeholder="Exemple : enlève une rangée sur deux sur le cylindre, sauf la première"></textarea>
+    <div class="boutons">
+      <button type="button" class="btn prim" id="ia-envoyer">Envoyer à
+        l'assistant</button>
+      <button type="button" class="btn" id="ia-copier">Copier
+        seulement</button>
+    </div>
+    <p class="aide" id="ia-msg" role="status"></p>
+    <p class="aide">L'assistant reçoit le mini manuel de l'outil, le bilan,
+      la liste des rangées et tous les réglages actuels, puis ta demande.
+      <a href="/guide" target="_blank" rel="noopener">Lire le mini
+      manuel</a></p>
+
+    <h3>Réponse de l'assistant<button type="button" class="info"
+      data-info="ia_rep">i</button></h3>
+    <textarea id="ia-rep" class="texte" placeholder="Colle ici la réponse complète de l'assistant"></textarea>
+    <div class="boutons">
+      <button type="button" class="btn prim" id="ia-appliquer">Appliquer la
+        réponse</button>
+    </div>
+    <p class="aide" id="ia-retour" role="status"></p>
+  </section>
+</aside>
+
+<main>
+  <div class="barre">
+    <div class="mesure"><b id="m-gard">–</b><span>billes gardées</span></div>
+    <div class="mesure"><b id="m-enl">–</b><span>enlevées</span></div>
+    <div class="mesure"><b id="m-rang">–</b><span>rangées</span></div>
+    <div class="mesure" id="b-chev"><b id="m-chev">–</b>
+      <span>chevauchements<button type="button" class="info" data-info="m_chev">i</button></span></div>
+    <div class="mesure"><b id="m-jeu">–</b><span>jeu mini entre billes<button type="button" class="info" data-info="m_jeu">i</button></span>
+    </div>
+    <span id="occupe" role="status">Calcul en cours…</span>
+    <div class="actions">
+      <button type="button" class="btn" id="annul" disabled>
+        Annuler les clics</button>
+      <a class="btn" href="/dl/pts" id="dl">Télécharger le .pts</a>
+      <button type="button" class="btn prim" id="export">
+        Exporter le .pts</button>
+      <button type="button" class="btn discret" id="quit">Quitter</button>
+    </div>
+    <p id="msg"></p>
+  </div>
+
+  <section class="panneau">
+    <header><h2>Coupe<button type="button" class="info" data-info="v_coupe">i</button></h2><small>une bille par rangée</small></header>
+    <div class="corps"><canvas id="cp"></canvas></div>
+  </section>
+
+  <section class="panneau">
+    <header><h2>Vue 3D<button type="button" class="info" data-info="v_3d">i</button></h2>
+      <small>glisser pour tourner, molette pour zoomer,
+        double-clic pour recentrer</small></header>
+    <div class="corps"><canvas id="v3"></canvas></div>
+  </section>
+
+  <section class="panneau" id="p-dev">
+    <header><h2>Développé<button type="button" class="info" data-info="v_dev">i</button></h2>
+      <small>clic sur une bille pour l'enlever ou la remettre
+        <span class="leg"><svg width="12" height="12"><circle cx="6" cy="6"
+          r="5" fill="#1F4E79"/></svg>gardée</span>
+        <span class="leg"><svg width="12" height="12"><circle cx="6" cy="6"
+          r="4.5" fill="none" stroke="#9AA5B1" stroke-width="1.5"/></svg>
+          enlevée par règle</span>
+        <span class="leg"><svg width="12" height="12"><circle cx="6" cy="6"
+          r="4.5" fill="none" stroke="#B5302A" stroke-width="1.5"/></svg>
+          enlevée au clic</span>
+        <span class="leg"><svg width="12" height="12"><circle cx="6" cy="6"
+          r="4.5" fill="#1F4E79" stroke="#B5302A" stroke-width="2"/></svg>
+          remise au clic</span>
+        <span class="leg"><svg width="12" height="12"><circle cx="6" cy="6"
+          r="4.5" fill="none" stroke="#8A5A12" stroke-width="1.5"/></svg>
+          sous nervure</span></small></header>
+    <div class="corps"><canvas id="dev"></canvas></div>
+  </section>
+</main>
+
+<div id="bulle"></div>
+<div id="pop" role="dialog" aria-live="polite"></div>
+<div id="toast" role="status"></div>
+
+<script>
+/* Script de secours, séparé du reste : les onglets marchent et les erreurs
+   s'affichent même si le script principal ne peut pas démarrer. */
+(function () {
+  function bandeau(t, permanent) {
+    var d = document.getElementById('erreur-js');
+    if (d && d.getAttribute('data-permanent') && !permanent) return;
+    if (!d) {
+      d = document.createElement('div'); d.id = 'erreur-js';
+      d.setAttribute('role', 'alert');
+      document.body.insertBefore(d, document.body.firstChild);
+    }
+    if (permanent) d.setAttribute('data-permanent', '1');
+    d.textContent = t;
+  }
+  window.bandeauErreur = bandeau;
+  window.effaceErreur = function () {
+    var d = document.getElementById('erreur-js');
+    if (d && !d.getAttribute('data-permanent')) d.remove();
+  };
+  if (location.protocol === 'file:') {
+    bandeau('Cette page a été ouverte en double-cliquant sur le fichier : '
+      + 'elle ne peut pas parler au programme Python. Lance « python '
+      + 'billes.py » puis utilise l\'adresse qu\'il affiche, en général '
+      + 'http://127.0.0.1:8765');
+  }
+  window.addEventListener('error', function (e) {
+    bandeau('Erreur dans l\'interface, ligne ' + (e.lineno || '?') + ' : '
+      + (e.message || 'inconnue') + '. Si tu viens de modifier le fichier, '
+      + 'vérifie cette ligne (guillemets droits " ou \' uniquement).');
+  });
+  var onglets = document.querySelectorAll('.onglets [role=tab]');
+  Array.prototype.forEach.call(onglets, function (b) {
+    b.addEventListener('click', function () {
+      Array.prototype.forEach.call(onglets, function (o) {
+        var on = o === b;
+        o.setAttribute('aria-selected', on ? 'true' : 'false');
+        document.getElementById(o.getAttribute('aria-controls')).hidden = !on;
+      });
+    });
+  });
+})();
+</script>
+<script>
+'use strict';
+const $ = s => document.querySelector(s);
+const $$ = s => [...document.querySelectorAll(s)];
+const esc = s => String(s).replace(/[&"<>]/g, c =>
+  ({'&': '&amp;', '"': '&quot;', '<': '&lt;', '>': '&gt;'}[c]));
+
+/* ---------- données ---------- */
+const TYPES = {          // libellé, nom du 1er champ, pictogramme
+  cyl:  ['Cylindre',     'Longueur', 'M10 2v16M5 2v16'],
+  arc:  ['Arc de rayon', 'Rayon',    'M4 18A14 14 0 0 1 18 4'],
+  plat: ['Zone plate',   'Longueur', 'M2 10h16M2 15h16'],
+  cone: ['Cône',         'Longueur', 'M5 18 15 2']
+};
+const ZONES = [[208,59,30],[39,64,40],[163,42,30],[282,26,40],
+               [16,50,42],[197,24,38]];
+const zc = (k, dl = 0, a = 1) => {
+  const idx = (Math.max(1, Math.floor(+k) || 1) - 1) % ZONES.length;
+  const [h, s, l] = ZONES[idx];
+  return `hsla(${h},${s}%,${Math.max(8, Math.min(88, l + dl))}%,${a})`;
+};
+const REGLES = [
+  ['R2,5-7', 'rangées'],
+  ['C1-4',   'billes dans la rangée'],
+  ['A0-90',  'secteur en degrés (A350-10 passe par 0°)'],
+  ['Z10-20', 'hauteur du centre, en mm'],
+  ['F2',     'forme du profil'],
+  ['K3',     'une rangée sur 3 (K3+1 : rangées 1, 4, 7…)'],
+  ['J2',     'une bille sur 2 dans chaque rangée']
+];
+const ENCRE = '#1C2632', GRIS = '#5D6A77', LAITON = '#A87A24',
+      NERV = '#8A5A12',
+      ROUGE = '#B5302A', ENLEVE = '#9AA5B1';
+const mx = T => T.reduce((p, v) => v > p ? v : p, -Infinity);
+const mn = T => T.reduce((p, v) => v < p ? v : p, Infinity);
+const nf = v => v == null || v === '' || !Number.isFinite(Number(v)) ? '–' :
+  Number(v).toLocaleString('fr-FR', {maximumFractionDigits: 2});
+
+let SG = [
+  {t: 'cyl',  L: 40,  a: 0,  nr: '', ps: 8, s0: 0, n: ''},
+  {t: 'arc',  L: 10,  a: 90, nr: '', ps: 8, s0: 0, n: ''},
+  {t: 'plat', L: -30, a: 0,  nr: '', ps: 8, s0: 0, n: ''}
+].map(g => ({inc: '', cut: '', cv: '', ...g}));
+let NV = [];                           // nervures
+let man = new Set(), B = [], Q = {}, LIGNES = [], tm, seq = 0, uid = 0;
+let HIT_CP = [], HIT_DEV = [], vue = {yaw: .6, pit: -.45, zoom: 1}, drag;
+
+/* ---------- explications « i » ---------- */
+const INFOS = {
+  profil: ['Profil de la pièce', `La pièce est une pièce de révolution :
+on décrit sa demi-coupe, du bas vers le haut, comme une suite de formes.
+La liste se lit comme la pièce : la forme du haut est en haut, F1 est tout
+en bas, et le point de départ est sous F1.\n\nChaque forme part de la fin de
+la précédente. Les billes sont posées sur ce profil, côté extérieur ou côté
+alésage. La couleur de chaque forme se retrouve dans les trois vues.`],
+  depart: ['Départ du profil', `Point où commence la forme F1 : son rayon
+(distance à l'axe) et sa hauteur. Le profil monte à partir de ce point.\n\n
+Exemple : un cylindre de Ø100 qui commence à z = 0 → rayon 50, hauteur 0.`],
+  f_L: ['Longueur ou rayon', `Cylindre : longueur le long de l'axe ; positive
+pour monter, négative pour descendre.\n\nZone plate : longueur radiale ;
+positive vers l'extérieur, négative vers l'axe.\n\nCône : longueur le long
+de la génératrice.\n\nArc : c'est le rayon de courbure.\n\nSi un arrêt à une
+hauteur ou à un rayon est réglé, cette valeur ne sert plus qu'à donner le
+sens et la limite de recherche.`],
+  f_a_arc: ['Angle de l’arc', `Angle balayé par l'arc, en degrés. Positif :
+l'arc tourne vers l'axe (arrondi bombé, comme un congé sur une arête
+extérieure). Négatif : l'arc tourne vers l'extérieur (congé creux, comme
+au pied d'un épaulement).\n\nAvec un arrêt réglé, c'est l'angle maximal :
+l'arc est coupé avant s'il atteint la hauteur ou le rayon demandé.`],
+  f_a_cone: ['Angle du cône', `Inclinaison de la génératrice par rapport à
+l'axe, en degrés. 0° = cylindre, 90° = zone plate. Positif : le cône
+s'évase en montant ; négatif : il se resserre.`],
+  f_cut: ['Arrêt de la forme', `Permet de couper une forme net, sans
+connaître sa longueur exacte.\n\n« à une hauteur » : la forme s'arrête dès
+qu'elle atteint la hauteur z donnée (utile pour une calotte coupée par un
+plan).\n« à un rayon » : elle s'arrête au rayon r donné (par exemple une
+zone plate jusqu'à r = 0, l'axe).\n\nSi la valeur n'est jamais atteinte, un
+avertissement s'affiche en haut.`],
+  f_cv: ['Valeur de coupe', `Hauteur z ou rayon r, en mm, où la forme est
+coupée. Elle s'arrête au premier point où elle atteint cette valeur.`],
+  f_inc: ['Inclinaison au départ', `Vide (« tangent ») : l'arc prolonge la
+forme d'avant sans cassure.\n\nSinon, angle de la tangente au départ de
+l'arc par rapport à l'axe (0° = vertical, vers le haut). Sert à faire
+partir un arc d'une arête vive.`],
+  f_nr: ['Rangées (mode manuel)', `Nombre de rangées posées sur cette forme.
+« auto » : la forme est remplie de bout en bout avec l'espacement donné.\n\n
+Ignoré en mode optimisé.`],
+  f_ps: ['Espacement (mode manuel)', `Distance entre deux rangées, mesurée le
+long du profil (sur un arc, le long de l'arc). Pour des rangées qui se
+touchent, utiliser le pas donné par l'onglet Calcul.`],
+  f_s0: ['Début (mode manuel)', `Position de la première rangée sur la
+forme, mesurée depuis son début, le long du profil. 0 = rangée posée sur
+la jonction avec la forme d'avant (elle n'est jamais posée deux fois).`],
+  f_n: ['Billes par rangée (mode manuel)', `Nombre de billes sur chaque
+rangée de cette forme. « auto » : calculé à partir du « Pas entre billes »
+de l'onglet Billes, donc adapté au rayon de chaque rangée (utile sur un
+arc ou une zone plate).`],
+  d: ['Diamètre des billes', `Diamètre des billes en mm. Les points exportés
+sont les centres des billes : la bille est tangente au profil, ou enfoncée
+si un enfoncement est réglé.`],
+  p: ['Enfoncement en rainure', `Profondeur dont chaque bille rentre dans la
+pièce (rainure, logement), en mm. 0 = bille simplement posée et tangente.
+Le centre est alors à (diamètre/2 − enfoncement) du profil.`],
+  side: ['Côté des billes', `Extérieur : billes posées sur la surface
+extérieure (arbre, bague).\nAlésage : billes posées à l'intérieur d'un
+alésage ; le centre est décalé vers l'axe.`],
+  mode: ['Mode de placement', `Manuel : tu règles les rangées forme par forme
+(nombre, espacement, billes par rangée) dans les options de chaque forme.\n\n
+Optimisé : l'outil couvre tout le profil d'un seul tenant et cherche le
+maximum de billes. Il choisit la position de chaque rangée, son nombre de
+billes et son décalage angulaire (quinconce optimale), sans chevauchement
+et sans bille qui rentre dans la matière. Il compare plusieurs départs et
+garde le meilleur.\n\nDans les deux modes, les nervures, règles et clics
+s'appliquent après.`],
+  jeu: ['Jeu mini entre billes', `Distance libre minimale imposée entre deux
+billes en mode optimisé, en mm. 0 = billes jointives. Un petit jeu
+(0,1 à 0,3 mm) laisse de la place aux tolérances de fabrication.`],
+  marge: ['Marge aux extrémités', `Distance laissée libre au début et à la fin
+du profil (mesurée le long de la ligne des centres), en mm. Évite qu'une
+bille déborde du bord de la pièce.`],
+  pt: ['Pas entre billes (auto)', `Utilisé quand « Billes par rangée » est sur
+« auto » : distance visée entre deux billes voisines d'une rangée, en mm.
+Le nombre de billes de chaque rangée est calculé à partir de ce pas et du
+rayon de la rangée.`],
+  q: ['Rangées en quinconce', `Décale une rangée sur deux d'un demi-pas
+angulaire, pour que les billes se logent entre celles de la rangée
+voisine. Permet de rapprocher les rangées. En mode optimisé, le décalage
+est calculé au mieux automatiquement.`],
+  a0: ['Angle de départ', `Angle, en degrés, de la première bille de chaque
+rangée (0° = axe X du repère, sens trigonométrique). Sert aussi de début
+au secteur couvert.`],
+  span: ['Secteur couvert', `Portion du tour couverte par les billes, en
+degrés, à partir de l'angle de départ. 360 = tour complet. Exemple : départ
+30°, secteur 120° → billes de 30° à 150°.`],
+  exportc: ['Export Creo', `Le fichier .pts contient une ligne « X Y Z » par
+bille gardée (centres, en mm). Dans Creo : Point > Offset Coordinate
+System > choisir le repère > Import du fichier. Creo accepte environ
+30 000 points par import.`],
+  axe: ['Axe de la pièce', `Axe du repère Creo qui correspond à l'axe de
+révolution de la pièce. Les coordonnées sont permutées pour que la pièce
+soit bien orientée à l'import.`],
+  nom: ['Nom du fichier', `Nom du fichier .pts écrit dans le dossier
+export_billes, à côté de billes.py. Les caractères spéciaux sont remplacés
+par « _ ».`],
+  nerv: ['Nervures', `Une nervure est une bande verticale de matière (ou un
+passage à laisser libre) sur la pièce. Toute bille qui la touche, jeu
+compris, est enlevée. Le test est fait en 3D : distance du centre de la
+bille à la nervure inférieure au rayon de la bille plus le jeu.\n\nLes
+nervures sont dessinées en hachuré dans le développé et en marron dans la
+vue 3D. Une bille sous une nervure ne peut pas être remise au clic.`],
+  n_t: ['Épaisseur de la nervure', `Largeur de la nervure en mm, mesurée
+perpendiculairement à son plan. Elle est réelle quel que soit le rayon :
+sur un dessus plat, la bande paraît plus large en angle près de l'axe.`],
+  n_n: ['Nombre de nervures', `Nombre de nervures réparties régulièrement sur
+le tour. 4 → une tous les 90°, 6 → une tous les 60°.`],
+  n_a: ['Angle de départ', `Angle de la première nervure, en degrés. Les
+autres suivent à intervalle régulier.`],
+  n_j: ['Jeu autour de la nervure', `Marge supplémentaire en mm : une bille
+est enlevée si elle passe à moins de ce jeu de la nervure.`],
+  n_z: ['Hauteur de la nervure', `Zone en hauteur couverte par la nervure,
+de z à z, en mm. Laisser vide pour aller jusqu'en bas ou jusqu'en haut.`],
+  regles: ['Règles de suppression', `Une ligne = une règle. Une bille est
+enlevée si elle remplit toutes les conditions de la ligne ; plusieurs
+lignes s'additionnent.\n\nExemples : « R3-5 » enlève les rangées 3 à 5 ;
+« K2 A0-90 » vide le quart 0-90° une rangée sur deux ; « F1 J3 » enlève
+une bille sur trois sur la forme F1 ; « Z40-999 » enlève tout ce qui est
+au-dessus de 40 mm.\n\nAttention : les numéros de rangée changent si le
+profil ou le diamètre changent ; « Z » et « F » restent valables.`],
+  calc: ['Billes qui se touchent', `Calculs pour des billes de même diamètre
+dont les centres sont sur un cercle : angle entre deux billes en contact,
+nombre maximal sur le cercle, rayon nécessaire pour N billes jointives, et
+pas mini entre deux rangées qui se touchent (alignées ou en quinconce).\n\n
+Ce calcul est indépendant de la pièce : il ne change pas le placement.`],
+  c_R: ['Rayon des centres', `Distance entre l'axe et le centre des billes,
+en mm. Pour des billes posées à l'extérieur d'un cylindre de rayon R :
+R + diamètre/2 (moins l'enfoncement).`],
+  c_N: ['Billes par rangée', `Facultatif. Laisser vide pour obtenir le
+maximum. Avec une valeur, l'outil donne le rayon pour que ces billes
+soient jointives et le jeu obtenu sur le rayon saisi (négatif = elles se
+chevauchent).`],
+  ia: ['Assistant IA interne', `Ouvre l'assistant de l'entreprise (Open
+WebUI) avec ta demande, le mini manuel de l'outil et l'état actuel de la
+pièce (bilan, liste des rangées, réglages).\n\nL'assistant répond avec des
+blocs « regles » ou « json » : colle sa réponse complète dans « Réponse de
+l'assistant » puis « Appliquer la réponse ».`],
+  ia_url: ['Adresse du site', `Adresse de l'assistant interne, par exemple
+http://ia.entreprise.local. Elle est mémorisée dans ce navigateur. On peut
+aussi l'écrire une fois pour toutes dans billes.py (section 5, en haut
+de la page), entre les
+balises &lt;div id="lien-assistant" hidden&gt; et &lt;/div&gt;, sans
+guillemets.`],
+  ia_modele: ['Modèle', `Facultatif : identifiant du modèle Open WebUI à
+utiliser (paramètre « model » de l'adresse). Si un modèle « assistant
+billes » a été créé avec le mini manuel en prompt système, indique son
+identifiant et décoche « Joindre le mini manuel ».`],
+  ia_rep: ['Appliquer la réponse', `Colle la réponse complète de
+l'assistant. L'outil y cherche les blocs \`\`\`regles (ajoutés aux règles
+existantes) et \`\`\`json (réglages à changer : profil, nervures, diamètre,
+mode…). Le reste du texte est ignoré. Le résumé de ce qui a été appliqué
+s'affiche en dessous.`],
+  v_coupe: ['Vue en coupe', `Demi-coupe de la pièce dans un plan passant par
+l'axe : matière hachurée, axe en trait mixte, une bille dessinée par
+rangée (de chaque côté). Les repères F1, F2… marquent le début de chaque
+forme. Survoler une bille donne sa rangée, son rayon et sa hauteur.`],
+  v_3d: ['Vue 3D', `Toutes les billes gardées, colorées par forme. Les billes
+enlevées sont des petits points gris, les nervures des rubans marron.
+Glisser pour tourner, molette pour zoomer, double-clic pour revenir à la
+vue de départ.`],
+  v_dev: ['Développé', `La pièce déroulée à plat : l'angle en horizontal (0 à
+360°), la position le long du profil en vertical (bas de la pièce en bas).
+Chaque bille est dessinée à sa taille réelle sur sa rangée.\n\nUn clic
+enlève ou remet une bille. Les nervures apparaissent en bandes
+hachurées.`],
+  m_chev: ['Chevauchements', `Nombre de paires de billes gardées qui se
+recouvrent (centres à moins d'un diamètre). Doit être 0 pour une pièce
+réalisable : augmenter l'espacement ou le jeu, ou passer en mode
+optimisé.`],
+  m_jeu: ['Jeu mini entre billes', `Plus petite distance libre entre deux
+billes gardées, en mm. 0 = au moins deux billes se touchent ; négatif =
+chevauchement.`]
+};
+function bi(k) {
+  return `<button type="button" class="info" data-info="${k}"
+    aria-expanded="false" aria-label="Explication : ${
+    esc((INFOS[k] || ['?'])[0])}">i</button>`;
+}
+function ouvreInfo(b) {
+  const p = $('#pop'), deja = b.getAttribute('aria-expanded') === 'true';
+  fermeInfo();
+  if (deja) return;
+  const [t, x] = INFOS[b.dataset.info] || ['', ''];
+  p.innerHTML = `<h4>${t}</h4>` + x.split(/\n\s*\n/).map(s =>
+    `<p>${s.replace(/\n/g, ' ').trim()}</p>`).join('');
+  p.style.display = 'block';
+  const r = b.getBoundingClientRect(), w = p.offsetWidth, h = p.offsetHeight,
+        cote = b.closest('aside');
+  let l, y;
+  if (cote && innerWidth > 980) {
+    l = cote.getBoundingClientRect().right + 10; y = r.top - 10;
+  } else {
+    l = Math.min(r.left - 10, innerWidth - w - 8); y = r.bottom + 8;
+    if (y + h > innerHeight - 8) y = r.top - h - 8;
+  }
+  p.style.left = Math.max(8, l) + 'px';
+  p.style.top = Math.max(8, Math.min(y, innerHeight - h - 8)) + 'px';
+  b.setAttribute('aria-expanded', 'true');
+}
+function fermeInfo() {
+  $('#pop').style.display = 'none';
+  for (const b of $$('.info[aria-expanded=true]'))
+    b.setAttribute('aria-expanded', 'false');
+}
+document.addEventListener('click', e => {
+  const b = e.target.closest('.info');
+  if (b) { e.preventDefault(); e.stopPropagation(); return ouvreInfo(b); }
+  if (!e.target.closest('#pop')) fermeInfo();
+}, true);
+document.addEventListener('keydown', e => { if (e.key === 'Escape') fermeInfo(); });
+$$('aside, main').forEach(el => el.addEventListener('scroll', fermeInfo,
+  true));
+for (const b of $$('.info')) {
+  b.setAttribute('aria-expanded', 'false');
+  b.setAttribute('aria-label', 'Explication : ' + (INFOS[b.dataset.info] || ['?'])[0]);
+}
+
+function badge() {
+  const n = NV.length + $('#regles').value.split('\n')
+    .filter(l => l.split('#')[0].trim()).length;
+  $('#nb-retraits').hidden = !n; $('#nb-retraits').textContent = n;
+}
+
+/* ---------- formes du profil (le haut de la liste = le haut) ---------- */
+const OUV = new WeakSet();
+function mini(T, i, k, lib, unite, vide = '', cl = '', info = '') {
+  const v = T[i][k] == null ? '' : T[i][k];
+  const val = vide === 'auto' && (v === 0 || v === '0') ? '' : v;
+  const id = 'm-' + (++uid);
+  return `<div class="mini${cl}"><span class="lib"><label for="${id}">${
+    esc(lib)}</label>${info ? bi(info) : ''}</span><span class="in"><input
+    id="${id}" type="number" step="any" data-k="${k}" value="${esc(val)
+    }" placeholder="${esc(vide)}">${unite ? `<i>${unite}</i>` : ''}</span></div>`;
+}
+function options(g) {
+  return [g.cut, String(g.inc == null ? '' : g.inc).trim() && g.t === 'arc',
+    +g.nr > 0, +g.n > 0, +g.s0 !== 0].filter(Boolean).length;
+}
+function formes() {
+  if (!SG.length) {
+    $('#formes').innerHTML = '<p class="vide-liste">Aucune forme : '
+      + 'ajoutez-en une.</p>';
+    return;
+  }
+  $('#formes').innerHTML = SG.map((g, i) => {
+    const T = TYPES[g.t] || TYPES.cyl, c = zc(i + 1), o = OUV.has(g),
+          n = options(g), cut = g.cut || '', cid = 'c-' + (++uid);
+    const angle = g.t === 'arc' ? mini(SG, i, 'a', g.cut ? 'Angle maxi'
+      : 'Angle', '°', '', '', 'f_a_arc') : g.t === 'cone' ? mini(SG, i, 'a',
+      'Angle', '°', '', '', 'f_a_cone') : '';
+    const det = o ? `<div class="det">
+      <div class="mini"><span class="lib"><label for="${cid}">Arrêt</label>${
+        bi('f_cut')}</span><span class="in"><select id="${cid}" data-k="cut">${
+        [['', g.t === 'arc' ? 'à l\'angle' : 'à la longueur'],
+         ['z', 'à une hauteur'], ['r', 'à un rayon']].map(([v, t]) =>
+        `<option value="${v}"${v === cut ? ' selected' : ''}>${t}</option>`)
+        .join('')}</select></span></div>${cut ? mini(SG, i, 'cv',
+        cut === 'z' ? 'Couper à z =' : 'Couper à r =', 'mm', '', '', 'f_cv')
+        : '<span></span>'}${g.t === 'arc' ? mini(SG, i, 'inc',
+        'Inclinaison au départ', '°', 'tangent', '', 'f_inc') + '<span></span>' : ''}${
+      mini(SG, i, 'nr', 'Rangées', '', 'auto', ' man', 'f_nr')}${
+      mini(SG, i, 'ps', 'Espacement', 'mm', '', ' man', 'f_ps')}${
+      mini(SG, i, 's0', 'Début', 'mm', '', ' man', 'f_s0')}${
+      mini(SG, i, 'n', 'Billes par rangée', '', 'auto', ' man', 'f_n')}</div>` : '';
+    return `<div class="forme" style="--z:${c}" data-i="${i}">
+      <div class="l1"><span class="num">F${i + 1}</span>
+        <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true">
+          <path d="${T[2]}" fill="none" stroke="${c}" stroke-width="2.2"
+          stroke-linecap="round"/></svg>
+        <select data-k="t" aria-label="Type de la forme F${i + 1}">${
+          Object.keys(TYPES).map(t => `<option value="${t}"${t === g.t
+          ? ' selected' : ''}>${TYPES[t][0]}</option>`).join('')}</select>
+        <span class="outils"><button type="button" data-a="1"
+          title="Monter dans la pièce" aria-label="Monter F${i + 1}"${
+          i < SG.length - 1 ? '' : ' disabled'}>&#8593;</button><button
+          type="button" data-a="-1" title="Descendre dans la pièce"
+          aria-label="Descendre F${i + 1}"${i ? '' : ' disabled'}>&#8595;
+          </button><button type="button" data-a="x" title="Supprimer"
+          aria-label="Supprimer F${i + 1}">&times;</button></span></div>
+      <div class="l2">${mini(SG, i, 'L', T[1], 'mm', '', '', 'f_L')}${angle}<button
+        type="button" class="plus" data-a="o" aria-expanded="${o}">${o
+        ? 'Masquer' : 'Options'}${!o && n ? ` <b>(${n})</b>` : ''}</button>
+      </div>${det}</div>`;
+  }).reverse().join('');
+}
+$('#formes').addEventListener('input', e => {
+  const f = e.target.closest('.forme'), k = e.target.dataset.k;
+  if (!f || !k) return;
+  const g = SG[+f.dataset.i];
+  if (!g) return;
+  g[k] = e.target.value;
+  if (k === 't') {
+    if (g.t === 'arc' && !+g.a) g.a = 90;
+    if (g.t === 'cone' && !+g.a) g.a = 30;
+    formes();
+    return calc();
+  }
+  if (k === 'cut') {
+    formes();
+    return calc();
+  }
+  planifie();
+});
+$('#formes').addEventListener('click', e => {
+  const b = e.target.closest('button[data-a]');
+  if (!b) return;
+  const i = +b.closest('.forme').dataset.i, a = b.dataset.a;
+  if (a === 'o') {
+    OUV.has(SG[i]) ? OUV.delete(SG[i]) : OUV.add(SG[i]);
+    return formes();
+  }
+  if (a === 'x') SG.splice(i, 1);
+  else {
+    const j = i + +a;
+    if (j >= 0 && j < SG.length) [SG[i], SG[j]] = [SG[j], SG[i]];
+  }
+  formes(); calc();
+});
+$('#ajout').onclick = () => {
+  const der = SG[SG.length - 1];
+  SG.push(der ? {...der} : {t: 'cyl', L: 20, a: 0, nr: '', ps: 8, s0: 0,
+    n: '', inc: '', cut: '', cv: ''});
+  formes(); calc();
+};
+
+/* ---------- nervures ---------- */
+function nervs() {
+  $('#nervs').innerHTML = NV.length ? NV.map((g, i) => `<div class="forme"
+    style="--z:${NERV}" data-i="${i}"><div class="l1"><span class="num">N${
+    i + 1}</span><span class="nerv-titre" style="flex:1;font-weight:600">${
+    +g.n > 1 ? esc(g.n) + ' nervures' : 'Nervure'}</span><span class="outils"><button
+    type="button" data-a="x" title="Supprimer" aria-label="Supprimer N${
+    i + 1}">&times;</button></span></div><div class="det"
+    style="border-top:0;padding-top:0;margin-top:6px">${
+    mini(NV, i, 't', 'Épaisseur', 'mm', '', '', 'n_t')}${mini(NV, i, 'n',
+    'Nombre', '×', '', '', 'n_n')}${mini(NV, i, 'a', 'Angle de départ', '°',
+    '', '', 'n_a')}${mini(NV, i, 'j', 'Jeu', 'mm', '', '', 'n_j')}${
+    mini(NV, i, 'z1', 'De z', 'mm', 'bas', '', 'n_z')}${mini(NV, i, 'z2',
+    'À z', 'mm', 'haut', '', 'n_z')}</div></div>`).join('')
+    : '<p class="vide-liste">Aucune nervure.</p>';
+  badge();
+}
+$('#nervs').addEventListener('input', e => {
+  const f = e.target.closest('.forme'), k = e.target.dataset.k;
+  if (!f || !k) return;
+  const g = NV[+f.dataset.i];
+  if (!g) return;
+  g[k] = e.target.value;
+  if (k === 'n') {
+    const t = f.querySelector('.nerv-titre');
+    if (t) t.textContent = +e.target.value > 1 ? e.target.value + ' nervures' : 'Nervure';
+  }
+});
+$('#nervs').addEventListener('click', e => {
+  const b = e.target.closest('button[data-a]');
+  if (!b) return;
+  NV.splice(+b.closest('.forme').dataset.i, 1); nervs(); calc();
+});
+$('#ajout-nerv').onclick = () => {
+  NV.push({t: 4, n: 6, a: 0, z1: '', z2: '', j: 0}); nervs(); calc();
+};
+function listeNerv() {
+  const out = [];
+  const lim = (v, def) => {
+    if (v == null || String(v).trim() === '') return def;
+    const x = +v;
+    return Number.isFinite(x) ? x : def;
+  };
+  for (const g of NV) {
+    const t = +g.t, n = parseInt(g.n, 10);
+    if (!(t > 0 && n > 0)) continue;
+    const z1 = lim(g.z1, -1e18), z2 = lim(g.z2, 1e18);
+    for (let q = 0; q < n; q++) {
+      const a = ((((+g.a || 0) + 360 * q / n) % 360) + 360) % 360;
+      out.push({a, h: t / 2, z1: Math.min(z1, z2), z2: Math.max(z1, z2),
+        j: Math.max(+g.j || 0, 0)});
+    }
+  }
+  return out;
+}
+
+function bande(n, d) {
+  const L = LIGNES.map(L => L.b).sort((p, q) => p[3] - q[3]), out = [];
+  if (!L.length) return out;
+  const ok = z => z >= n.z1 && z <= n.z2;
+  L.forEach((b, i) => {
+    const a = L[i - 1];
+    if (a) for (const zl of [n.z1, n.z2])
+      if ((a[4] - zl) * (b[4] - zl) < 0) {
+        const f = (zl - a[4]) / (b[4] - a[4]);
+        out.push({s: a[3] + f * (b[3] - a[3]), r: a[5] + f * (b[5] - a[5]),
+                  z: zl});
+      }
+    if (ok(b[4])) out.push({s: b[3], r: b[5], z: b[4]});
+  });
+  if (out.length && ok(L[0][4])) out.unshift({...out[0], s: out[0].s - d / 2});
+  const der = out[out.length - 1];
+  if (der && ok(L[L.length - 1][4])) out.push({...der, s: der.s + d / 2});
+  return out;
+}
+
+/* ---------- règles ---------- */
+$('#syntaxe').innerHTML = REGLES.map(([c, t]) =>
+  `<dt><button type="button" data-c="${c}">${c}</button></dt>
+   <dd>${t}</dd>`).join('');
+$('#syntaxe').addEventListener('click', e => {
+  const b = e.target.closest('button[data-c]');
+  if (!b) return;
+  const ta = $('#regles'), v = ta.value, p = ta.selectionStart;
+  const sep = p && !/\s$/.test(v.slice(0, p)) ? ' ' : '';
+  ta.value = v.slice(0, p) + sep + b.dataset.c + v.slice(p);
+  ta.focus(); ta.selectionStart = ta.selectionEnd = p + sep.length +
+    b.dataset.c.length;
+  badge(); planifie();
+});
+
+/* ---------- échanges avec Python ---------- */
+function params() {
+  const o = {man: [...man], segs: SG, nerv: NV, regles: $('#regles').value};
+  for (const e of $$('aside [name]')) {
+    if (e.type === 'radio') { if (e.checked) o[e.name] = e.value; }
+    else o[e.name] = e.type === 'checkbox' ? e.checked : e.value;
+  }
+  return o;
+}
+async function demande(url, signal) {
+  if (location.protocol === 'file:') throw new Error('Page ouverte en '
+    + 'double-cliquant sur le fichier : lance « python billes.py » et '
+    + 'utilise l\'adresse qu\'il affiche (http://127.0.0.1:8765).');
+  const ac = new AbortController();
+  let timeout = false;
+  const onAbort = () => ac.abort();
+  if (signal) {
+    if (signal.aborted) ac.abort();
+    else signal.addEventListener('abort', onAbort, {once: true});
+  }
+  const minuterie = setTimeout(() => { timeout = true; ac.abort(); }, 30000);
+  let rep, txt;
+  try {
+    rep = await fetch(url, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      signal: ac.signal,
+      body: JSON.stringify(params())
+    });
+    txt = await rep.text();
+  } catch (e) {
+    if (timeout) throw new Error('Le programme Python ne répond pas depuis '
+      + '30 s. Ferme la fenêtre noire, relance billes.py (la dernière '
+      + 'version) et recharge la page (F5).');
+    if (e.name === 'AbortError') throw e;
+    throw new Error('Impossible de joindre le programme Python à l\'adresse '
+      + location.host + '. La fenêtre noire est-elle toujours ouverte ? '
+      + 'Si oui, relance billes.py et recharge la page (F5).');
+  } finally {
+    clearTimeout(minuterie);
+    if (signal) signal.removeEventListener('abort', onAbort);
+  }
+  if (!rep.ok) throw new Error('Le programme Python a répondu une erreur '
+    + rep.status + ' sur ' + url + ' : ' + txt.slice(0, 160));
+  try { return JSON.parse(txt); }
+  catch (e) {
+    throw new Error('Réponse illisible du programme Python sur ' + url
+      + ' (version de billes.py différente de la page ?) : « '
+      + txt.slice(0, 120) + ' »');
+  }
+}
+const post = url => demande(url).catch(e => {
+  bandeauErreur(e.message); return {err: [e.message]};
+});
+function planifie() {
+  document.body.classList.toggle('opt', params().mode === 'opt');
+  clearTimeout(tm); tm = setTimeout(calc, params().mode === 'opt' ? 400
+    : 220);
+}
+let ctrl = null;
+async function calc() {
+  const n = ++seq;
+  if (ctrl) ctrl.abort();
+  ctrl = new AbortController();
+  document.body.classList.add('calcul');
+  let r;
+  try {
+    r = await demande('/calc', ctrl.signal);
+  } catch (e) {
+    if (e.name === 'AbortError') return;
+    if (n === seq) document.body.classList.remove('calcul');
+    return bandeauErreur(e.message);
+  }
+  if (n !== seq) return;
+  document.body.classList.remove('calcul');
+  if (r.abandon) return;
+  effaceErreur();
+  affiche(r);
+}
+function affiche(r) {
+  Q = r; B = r.billes || []; lignes(); bilan(); dessine();
+}
+function lignes() {
+  const m = new Map();
+  for (const b of B) {
+    const o = m.get(b[0]) || {b, n: 0, g: 0};
+    o.n++; if (b[6] % 3 === 0) o.g++;
+    m.set(b[0], o);
+  }
+  LIGNES = [...m.values()];
+}
+function bilan() {
+  const g = B.filter(b => b[6] % 3 === 0).length;
+  $('#m-gard').textContent = B.length ? `${g} / ${B.length}` : '0';
+  $('#m-enl').textContent = B.length - g;
+  $('#m-rang').textContent = LIGNES.length;
+  $('#m-chev').textContent = Q.chev || 0;
+  $('#b-chev').classList.toggle('alerte', (Q.chev || 0) > 0);
+  $('#m-jeu').textContent = Q.jeu == null ? '–' : nf(Q.jeu) + ' mm';
+  const re = (Q.err || []).filter(t => t.startsWith('ligne'));
+  $('#regerr').textContent = re.join('\n');
+  $('#msg').textContent = [Q.info, ...(Q.err || []).filter(t =>
+    !t.startsWith('ligne')), ...(Q.warn || [])].filter(Boolean).join('\n');
+  $('#annul').disabled = !man.size;
+  $('#annul').textContent = man.size ? `Annuler les clics (${man.size})`
+    : 'Annuler les clics';
+}
+
+/* ---------- outils de dessin ---------- */
+function toile(id) {
+  const c = $(id), r = devicePixelRatio || 1, W = c.clientWidth || 0,
+        H = c.clientHeight || 0;
+  c.width = Math.max(1, Math.round(W * r));
+  c.height = Math.max(1, Math.round(H * r));
+  const x = c.getContext('2d');
+  x.setTransform(r, 0, 0, r, 0, 0);
+  x.font = '12px ' + getComputedStyle(document.body).fontFamily;
+  x.textBaseline = 'alphabetic';
+  return [x, W, H];
+}
+function vide(x, W, H) {
+  if (W < 40 || H < 30) return;
+  x.fillStyle = GRIS; x.textAlign = 'center';
+  x.fillText('Ajoutez une forme au profil pour placer des billes.',
+    W / 2, H / 2);
+}
+function trait(x, a, b, c, d) {
+  x.beginPath(); x.moveTo(a, b); x.lineTo(c, d); x.stroke();
+}
+function hachures(x) {
+  const c = document.createElement('canvas'); c.width = c.height = 9;
+  const g = c.getContext('2d');
+  g.strokeStyle = '#A3AEB9'; g.lineWidth = 1;
+  g.beginPath(); g.moveTo(0, 9); g.lineTo(9, 0);
+  g.moveTo(-1, 1); g.lineTo(1, -1); g.moveTo(8, 10); g.lineTo(10, 8);
+  g.stroke();
+  return x.createPattern(c, 'repeat');
+}
+function bille(x, X, Y, rx, ry, b) {
+  if (!Number.isFinite(X) || !Number.isFinite(Y)) return;
+  const r1 = Number.isFinite(rx) ? Math.max(rx, 1.2) : 1.2;
+  const r2 = Number.isFinite(ry) ? Math.max(ry, 1.2) : 1.2;
+  x.beginPath(); x.ellipse(X, Y, r1, r2, 0, 0, 2 * Math.PI);
+  if (b[6] % 3 === 0) {
+    x.fillStyle = zc(b[10]); x.fill();
+    if (b[6] === 3) { x.strokeStyle = ROUGE; x.lineWidth = 2; x.stroke(); }
+  } else {
+    x.strokeStyle = b[6] === 2 ? ROUGE : b[6] === 4 ? NERV : ENLEVE;
+    x.lineWidth = 1.4; x.stroke();
+  }
+}
+
+/* ---------- vue en coupe (dessin technique) ---------- */
+function coupe() {
+  const [x, W, H] = toile('#cp'), pr = Q.prof || [];
+  HIT_CP = [];
+  if (W < 40 || H < 40) return;
+  if (!pr.length) return vide(x, W, H);
+  const d = +params().d || 1, ext = params().side !== 'int';
+  const pts = [...pr, ...B.map(b => [b[5], b[4]])];
+  const R = Math.max(1e-3, mx(pts.map(p => Math.abs(p[0]))) + d);
+  const za = mn(pts.map(p => p[1])) - d;
+  const zb = mx(pts.map(p => p[1])) + d;
+  const k = Math.max(1e-4, Math.min((W - 110) / (2 * R),
+    (H - 70) / (zb - za || 1)));
+  const X = r => W / 2 + r * k, Y = z => H / 2 - 10 - (z - (za + zb) / 2) * k;
+  const z0 = pr[0][1], z1 = pr[pr.length - 1][1], Ro = R + d;
+
+  x.fillStyle = hachures(x);
+  for (const s of [1, -1]) {
+    x.beginPath();
+    x.moveTo(X(ext ? 0 : s * Ro), Y(z0));
+    pr.forEach(p => x.lineTo(X(s * p[0]), Y(p[1])));
+    x.lineTo(X(ext ? 0 : s * Ro), Y(z1));
+    x.closePath(); x.fill();
+  }
+  x.strokeStyle = ENCRE; x.lineWidth = 2; x.lineJoin = 'round';
+  for (const s of [1, -1]) {
+    x.beginPath();
+    pr.forEach((p, i) => x[i ? 'lineTo' : 'moveTo'](X(s * p[0]), Y(p[1])));
+    x.stroke();
+  }
+  x.strokeStyle = GRIS; x.lineWidth = 1;
+  x.setLineDash([16, 3, 2, 3]);
+  trait(x, X(0), Y(zb) - 14, X(0), Y(za) + 10);
+  x.setLineDash([]);
+
+  for (const L of LIGNES) {
+    const b = L.b, r = d / 2 * k;
+    for (const s of [1, -1]) {
+      const cx = X(s * b[5]), cy = Y(b[4]);
+      x.beginPath(); x.arc(cx, cy, Math.max(r, 1.5), 0, 2 * Math.PI);
+      if (L.g) { x.fillStyle = zc(b[10], 0, .92); x.fill(); }
+      else { x.strokeStyle = ENLEVE; x.lineWidth = 1.3; x.stroke(); }
+      if (r > 4) {
+        x.strokeStyle = L.g ? 'rgba(255,255,255,.8)' : ENLEVE;
+        x.lineWidth = 1;
+        trait(x, cx - r * .45, cy, cx + r * .45, cy);
+        trait(x, cx, cy - r * .45, cx, cy + r * .45);
+      }
+      HIT_CP.push([cx, cy, Math.max(r, 7), L]);
+    }
+  }
+  x.fillStyle = x.strokeStyle = LAITON;
+  x.textAlign = 'left'; x.lineWidth = 1;
+  (Q.bornes || []).forEach((p, i) => {
+    const px = X(Math.abs(p[0])), py = Y(p[1]), lx = W / 2 + R * k + 14;
+    x.beginPath(); x.arc(px, py, 3, 0, 2 * Math.PI); x.fill();
+    x.setLineDash([2, 3]); trait(x, px + 4, py, lx - 4, py);
+    x.setLineDash([]); x.fillText('F' + (i + 1), lx, py + 4);
+  });
+
+  const r0 = Math.abs(pr[0][0]);
+  if (r0 > 0) {
+    const yd = Math.min(H - 12, Y(Math.min(za + d, z0)) + 30);
+    x.strokeStyle = ENCRE; x.fillStyle = ENCRE; x.lineWidth = 1;
+    trait(x, X(-r0), Y(z0) + 4, X(-r0), yd + 5);
+    trait(x, X(r0), Y(z0) + 4, X(r0), yd + 5);
+    trait(x, X(-r0), yd, X(r0), yd);
+    for (const [a, s] of [[X(-r0), 1], [X(r0), -1]]) {
+      x.beginPath(); x.moveTo(a, yd); x.lineTo(a + 8 * s, yd - 3);
+      x.lineTo(a + 8 * s, yd + 3); x.closePath(); x.fill();
+    }
+    const t = 'Ø ' + nf(2 * r0), w = x.measureText(t).width + 8;
+    x.fillStyle = '#F7F8F9'; x.fillRect(W / 2 - w / 2, yd - 15, w, 13);
+    x.fillStyle = ENCRE; x.textAlign = 'center';
+    x.fillText(t, W / 2, yd - 4);
+  }
+}
+
+/* ---------- vue 3D ---------- */
+function vue3d() {
+  const [x, W, H] = toile('#v3');
+  if (W < 40 || H < 40) return;
+  if (!B.length) return vide(x, W, H);
+  const d = +params().d || 1;
+  const cy = Math.cos(vue.yaw), sy = Math.sin(vue.yaw);
+  const cp = Math.cos(vue.pit), sp = Math.sin(vue.pit);
+  const Z = B.map(b => b[4]);
+  const zm = (mn(Z) + mx(Z)) / 2;
+  const ext = Math.max(1e-3, mx(B.map(b => b[5])),
+    mx(Z.map(z => Math.abs(z - zm)))) + d;
+  const k = Math.min(W, H) / 2.4 / ext * vue.zoom;
+  const proj = (X, Y, z) => {
+    const x1 = X * cy - Y * sy, y1 = X * sy + Y * cy;
+    return [W / 2 + x1 * k, H / 2 - (z * cp - y1 * sp) * k,
+            y1 * cp + z * sp];
+  };
+  x.strokeStyle = GRIS; x.lineWidth = 1; x.setLineDash([16, 3, 2, 3]);
+  const a = proj(0, 0, mn(Z) - zm - 2 * d),
+        b = proj(0, 0, mx(Z) - zm + 2 * d);
+  trait(x, a[0], a[1], b[0], b[1]); x.setLineDash([]);
+  const items = B.map(b => {
+    const t = b[2] * Math.PI / 180;
+    return [...proj(b[5] * Math.cos(t), b[5] * Math.sin(t), b[4] - zm), b];
+  });
+  for (const n of listeNerv()) {
+    const t = n.a * Math.PI / 180, L = bande(n, d).filter((p, i, T) =>
+      p.z !== (T[i - 1] || {}).z || p.r !== (T[i - 1] || {}).r);
+    for (let i = 1; i < L.length; i++) {
+      const A = proj(L[i - 1].r * Math.cos(t), L[i - 1].r * Math.sin(t),
+        L[i - 1].z - zm), C = proj(L[i].r * Math.cos(t), L[i].r *
+        Math.sin(t), L[i].z - zm);
+      items.push([A[0], A[1], (A[2] + C[2]) / 2, null, C, n.h]);
+    }
+  }
+  items.sort((p, q) => q[2] - p[2]).forEach(([X, Y, p, b, C, h]) => {
+    x.beginPath();
+    if (!b) {
+      x.moveTo(X, Y); x.lineTo(C[0], C[1]); x.lineCap = 'round';
+      x.lineWidth = Math.max(2.5, 2 * h * k); x.strokeStyle = NERV;
+      x.stroke(); return;
+    }
+    if (b[6] % 3) {
+      x.arc(X, Y, 1.4, 0, 2 * Math.PI); x.fillStyle = '#B9C2CB'; x.fill();
+      return;
+    }
+    const r = Math.max(1.5, d / 2 * k);
+    x.arc(X, Y, r, 0, 2 * Math.PI);
+    x.fillStyle = zc(b[10], -16 * p / ext); x.fill();
+    if (r > 3) { x.strokeStyle = zc(b[10], -14, .5); x.lineWidth = .8;
+                 x.stroke(); }
+  });
+}
+
+/* ---------- vue développée ---------- */
+let M = null;
+const pdev = b => [62 + b[2] * M.kx, 14 + (M.s1 - b[3]) * M.ky];
+function developpe() {
+  const [x, W, H] = toile('#dev');
+  HIT_DEV = [];
+  if (W < 120 || H < 50) { M = null; return; }
+  if (!B.length) { M = null; return vide(x, W, H); }
+  const d = +params().d || 1, S = B.map(b => b[3]);
+  const s0 = mn(S) - d, s1 = mx(S) + d;
+  M = {kx: (W - 104) / 360, ky: (H - 36) / Math.max(s1 - s0, 1e-3), s1};
+  x.textAlign = 'center';
+  for (let a = 0; a <= 360; a += 45) {
+    const X = 62 + a * M.kx;
+    x.strokeStyle = a % 180 ? '#DDE2E7' : '#C7CED6'; x.lineWidth = 1;
+    trait(x, X, 4, X, H - 20);
+    x.fillStyle = GRIS; x.fillText(a + '°', X, H - 6);
+  }
+  x.setLineDash([5, 4]); x.strokeStyle = LAITON; x.fillStyle = LAITON;
+  x.textAlign = 'left';
+  (Q.bornes || []).forEach((p, i) => {
+    const Y = 14 + (s1 - p[2]) * M.ky;
+    if (Y < 2 || Y > H - 20) return;
+    trait(x, 62, Y, W - 34, Y);
+    x.fillText('F' + (i + 1), W - 30, Y + 4);
+  });
+  x.setLineDash([]);
+  const pat = hachures(x), X0 = 62, X1 = 62 + 360 * M.kx;
+  x.save(); x.beginPath(); x.rect(X0, 0, X1 - X0, H - 20); x.clip();
+  for (const n of listeNerv()) {
+    const pt = bande(n, d).map(p => [Math.asin(Math.min(1, n.h /
+      Math.max(p.r, 1e-9))) * 180 / Math.PI, p.s]);
+    if (pt.length < 2) continue;
+    for (const dec of [-360, 0, 360]) {
+      x.beginPath();
+      pt.forEach(([w, s], i) => x[i ? 'lineTo' : 'moveTo'](X0 + (n.a - w
+        + dec) * M.kx, 14 + (M.s1 - s) * M.ky));
+      for (const [w, s] of [...pt].reverse())
+        x.lineTo(X0 + (n.a + w + dec) * M.kx, 14 + (M.s1 - s) * M.ky);
+      x.closePath(); x.fillStyle = 'rgba(168,122,36,.18)'; x.fill();
+      x.fillStyle = pat; x.fill();
+      x.strokeStyle = NERV; x.lineWidth = 1.2; x.stroke();
+    }
+  }
+  for (const b of B) {
+    const [X, Y] = pdev(b);
+    const rx = b[5] > 1e-6 ? (d / 2 / b[5] * 180 / Math.PI * M.kx) : (180 * M.kx);
+    const ry = d / 2 * M.ky;
+    bille(x, X, Y, rx, ry, b);
+    HIT_DEV.push([X, Y, Math.max(Math.min(rx, 40), ry, 6), b]);
+  }
+  x.restore();
+  x.textAlign = 'right';
+  let yPrec = -99;
+  for (const L of LIGNES) {
+    const Y = pdev(L.b)[1];
+    if (Math.abs(Y - yPrec) < 12) continue;
+    yPrec = Y; x.fillStyle = GRIS; x.fillText('R' + L.b[0], 30, Y + 4);
+  }
+}
+function dessine() { coupe(); vue3d(); developpe(); }
+
+/* ---------- survol, clic, rotation ---------- */
+function proche(liste, e) {
+  const r = e.target.getBoundingClientRect(), px = e.clientX - r.left,
+        py = e.clientY - r.top;
+  let best = null, bd = Infinity;
+  for (const h of liste) {
+    const q = (h[0] - px) ** 2 + (h[1] - py) ** 2;
+    if (q < bd && q <= h[2] * h[2] * 1.4) { bd = q; best = h; }
+  }
+  return best;
+}
+function bulle(e, txt) {
+  const el = $('#bulle');
+  if (!txt) { el.style.display = 'none'; return; }
+  el.textContent = txt; el.style.display = 'block';
+  const l = Math.min(e.clientX + 14, innerWidth - el.offsetWidth - 8);
+  let y = e.clientY + 16;
+  if (y + el.offsetHeight > innerHeight - 8) y = e.clientY - el.offsetHeight - 10;
+  el.style.left = Math.max(8, l) + 'px';
+  el.style.top = Math.max(8, y) + 'px';
+}
+const ETATS = ['gardée', 'enlevée par règle', 'enlevée au clic',
+               'remise au clic', 'enlevée par une nervure'];
+$('#dev').addEventListener('mousemove', e => {
+  const h = proche(HIT_DEV, e), b = h && h[3];
+  bulle(e, b && `Rangée ${b[0]}, bille ${b[1]} (F${b[10]}) : ` +
+    `${nf(b[2])}°, z = ${nf(b[4])} mm, ${ETATS[b[6]] || ''}`);
+});
+$('#dev').addEventListener('click', e => {
+  const h = proche(HIT_DEV, e);
+  if (!h) return;
+  if (h[3][6] === 4) {
+    toast('Cette bille est sous une nervure : modifiez ou supprimez la nervure pour la remettre.');
+    return;
+  }
+  const c = h[3][0] + ':' + h[3][1];
+  man.has(c) ? man.delete(c) : man.add(c);
+  calc();
+});
+$('#cp').addEventListener('mousemove', e => {
+  const h = proche(HIT_CP, e), L = h && h[3];
+  bulle(e, L && `Rangée ${L.b[0]} (F${L.b[10]}) : r = ${nf(L.b[5])} mm,` +
+    ` z = ${nf(L.b[4])} mm, ${L.g} / ${L.n} billes gardées`);
+});
+for (const c of ['#dev', '#cp']) $(c).addEventListener('mouseleave',
+  () => bulle(null, ''));
+$('#v3').addEventListener('mousedown', e => drag = [e.clientX, e.clientY]);
+addEventListener('mouseup', () => drag = null);
+addEventListener('mousemove', e => {
+  if (!drag) return;
+  vue.yaw += (e.clientX - drag[0]) / 120;
+  vue.pit = Math.max(-1.5, Math.min(1.5, vue.pit + (e.clientY - drag[1])
+    / 120));
+  drag = [e.clientX, e.clientY]; vue3d();
+});
+$('#v3').addEventListener('wheel', e => {
+  e.preventDefault();
+  vue.zoom = Math.max(.3, Math.min(8, vue.zoom * (e.deltaY < 0 ? 1.12
+    : 1 / 1.12)));
+  vue3d();
+}, {passive: false});
+$('#v3').addEventListener('dblclick', () => {
+  vue = {yaw: .6, pit: -.45, zoom: 1}; vue3d();
+});
+const RO = new ResizeObserver(dessine);
+RO.observe($('main'));
+
+/* ---------- actions ---------- */
+function toast(t) {
+  const el = $('#toast'); el.textContent = t; el.classList.add('on');
+  clearTimeout(el._t); el._t = setTimeout(() => el.classList.remove('on'),
+    4500);
+}
+$('#export').onclick = async () => {
+  seq++; if (ctrl) ctrl.abort();
+  const r = await post('/export');
+  document.body.classList.remove('calcul');
+  if (r.billes && !r.abandon) { effaceErreur(); affiche(r); }
+  toast(r.fichier ? 'Fichier exporté : ' + r.fichier
+    : 'Rien à exporter : aucune bille gardée.');
+};
+$('#annul').onclick = () => { man.clear(); calc(); };
+$('#quit').onclick = () => {
+  clearTimeout(tm); seq++; if (ctrl) ctrl.abort(); RO.disconnect();
+  fetch('/stop', {method: 'POST', body: '{}'}).catch(() => {});
+  document.body.innerHTML = '<div class="fin"><div><h2>Programme ' +
+    'arrêté</h2><p>Relancez billes.py pour reprendre.</p></div></div>';
+};
+$('aside').addEventListener('input', e => {
+  if (e.target.closest('#v-ia')) return;
+  if (e.target.closest('#calc')) return contact();
+  if (e.target.id === 'regles') badge();
+  if (!e.target.closest('#formes')) planifie();
+});
+
+/* ---------- calculateur de contact (calcul fait par Python) ---------- */
+async function contact() {
+  if (location.protocol === 'file:') return;
+  const v = k => $('#c-' + k).value;
+  let r;
+  try {
+    const resp = await fetch('/contact', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({d: v('d'), R: v('R'), j: v('j'), N: v('N')})
+    });
+    if (!resp.ok) return;
+    r = await resp.json();
+  } catch (e) { return; }
+  $('#c-err').textContent = r.err || '';
+  $('#c-res').innerHTML = (r.res || []).map(([t, x, u]) =>
+    `<tr${x == null ? ' class="alerte"' : ''}><td>${esc(t)}</td><td>${
+    x == null ? '' : nf(x) + (u ? ' ' + esc(u) : '')}</td></tr>`).join('');
+}
+$('#c-piece').onclick = () => {
+  const p = params(), d = +p.d || 0, e = d / 2 - (+p.p || 0);
+  $('#c-d').value = d;
+  $('#c-j').value = p.mode === 'opt' ? +p.jeu || 0 : 0;
+  $('#c-R').value = +(+p.r0 + (p.side === 'int' ? -e : e)).toFixed(4);
+  contact();
+};
+contact();
+
+/* ---------- assistant IA interne (Open WebUI) ---------- */
+const LIEN_ASSISTANT = (($('#lien-assistant') || {}).textContent || '')
+  .replace(/[\s'"‘’“”«»;<>]+/g, ' ').trim().split(' ')[0] || '';
+const memo = {
+  lire(k, d) { try { const v = localStorage.getItem('billes.' + k);
+    return v === null ? d : v; } catch (e) { return d; } },
+  ecrire(k, v) { try { localStorage.setItem('billes.' + k, v); }
+    catch (e) {} }
+};
+$('#ia-url').value = memo.lire('url', '') || LIEN_ASSISTANT;
+$('#ia-modele').value = memo.lire('modele', '');
+$('#ia-manuel').checked = memo.lire('manuel', '1') === '1';
+$('#ia-temp').checked = memo.lire('temp', '0') === '1';
+$('#v-ia').addEventListener('input', e => {
+  const t = e.target;
+  if (t.id === 'ia-url') memo.ecrire('url', t.value.trim());
+  if (t.id === 'ia-modele') memo.ecrire('modele', t.value.trim());
+  if (t.id === 'ia-manuel') memo.ecrire('manuel', t.checked ? '1' : '0');
+  if (t.id === 'ia-temp') memo.ecrire('temp', t.checked ? '1' : '0');
+});
+let GUIDE_CACHE = null;
+async function lireGuide() {
+  if (GUIDE_CACHE !== null) return GUIDE_CACHE;
+  if (location.protocol === 'file:') return '';
+  try {
+    const r = await fetch('/guide');
+    if (r.ok) { GUIDE_CACHE = await r.text(); return GUIDE_CACHE; }
+  } catch (e) {}
+  return '';
+}
+lireGuide();
+function contexte() {
+  const g = B.filter(b => b[6] % 3 === 0).length, P = params(),
+        MAXR = 150;
+  const rangs = LIGNES.slice(0, MAXR).map(L => `R${L.b[0]} F${L.b[10]} z=${
+    nf(L.b[4])} r=${nf(L.b[5])} ${L.g}/${L.n}`).join('\n');
+  return `[Contexte billes.py]\nBilan : ${g} billes gardées sur ${B.length
+    }, ${LIGNES.length} rangées, ${Q.chev || 0} chevauchement(s), jeu mini ${
+    Q.jeu == null ? '–' : nf(Q.jeu) + ' mm'}.\nRangées (n°, forme, hauteur z `
+    + `du centre, rayon des centres, billes gardées / total) :\n${rangs}${
+    LIGNES.length > MAXR ? `\n… (${LIGNES.length - MAXR} rangées de plus)`
+    : ''}\nRéglages :\n${JSON.stringify(P)}`;
+}
+async function messageIA() {
+  const manuel = $('#ia-manuel').checked ? await lireGuide() : '';
+  const dem = $('#ia-dem').value.trim() || '(à compléter)';
+  return (manuel ? manuel.trim() + '\n\n---\n\n' : '') + contexte()
+    + '\n\nMa demande : ' + dem;
+}
+async function copier(t) {
+  try { await navigator.clipboard.writeText(t); return true; }
+  catch (e) {
+    const ta = document.createElement('textarea');
+    ta.value = t; ta.style.position = 'fixed'; ta.style.opacity = '0';
+    document.body.appendChild(ta); ta.select();
+    let ok = false;
+    try { ok = document.execCommand('copy'); } catch (x) {}
+    ta.remove(); return ok;
+  }
+}
+$('#ia-envoyer').onclick = async () => {
+  let url = $('#ia-url').value.trim();
+  if (!url) {
+    $('#ia-msg').textContent = 'Indique d\'abord l\'adresse du site interne.';
+    return $('#ia-url').focus();
+  }
+  if (!/^[a-z]+:\/\//i.test(url)) url = 'https://' + url;
+  let u;
+  try { u = new URL(url); }
+  catch (e) {
+    $('#ia-msg').textContent = 'Adresse du site invalide : ' + url;
+    return;
+  }
+  const msg = await messageIA(), copie = await copier(msg);
+  const m = $('#ia-modele').value.trim();
+  if (m) u.searchParams.set('model', m);
+  if ($('#ia-temp').checked) u.searchParams.set('temporary-chat', 'true');
+  const dansAdresse = encodeURIComponent(msg).length < 6000;
+  if (dansAdresse) u.searchParams.set('q', msg);
+  const fen = window.open(u.toString(), '_blank', 'noopener');
+  if (!fen) {
+    $('#ia-msg').textContent = copie
+      ? 'Fenêtre bloquée par le navigateur : autorise les pop-ups, ou ouvre le site et colle le message (déjà copié, Ctrl+V).'
+      : 'Fenêtre bloquée par le navigateur : utilise « Copier seulement » puis colle le message dans le site.';
+    return;
+  }
+  $('#ia-msg').textContent = dansAdresse
+    ? 'Assistant ouvert, ta demande est déjà dans la zone de message.'
+    : copie ? 'Assistant ouvert. Le message (mini manuel + pièce + demande) '
+      + 'est copié : colle-le dans la zone de message (Ctrl+V).'
+    : 'Assistant ouvert, mais la copie a échoué : utilise « Copier '
+      + 'seulement ».';
+};
+$('#ia-copier').onclick = async () => {
+  const ok = await copier(await messageIA());
+  $('#ia-msg').textContent = ok ? 'Message copié : colle-le dans '
+    + 'l\'assistant (Ctrl+V).' : 'La copie a échoué.';
+};
+
+/* réponse de l'assistant : blocs ```regles et ```json */
+const NOMS = {d: 'diamètre', p: 'enfoncement', side: 'côté', mode: 'mode',
+  jeu: 'jeu mini', marge: 'marge', pt: 'pas entre billes', q: 'quinconce',
+  a0: 'angle de départ', span: 'secteur', axe: 'axe Creo',
+  nom: 'nom du fichier', r0: 'rayon de départ', z0: 'hauteur de départ'};
+function appliquer(txt) {
+  const blocs = [...txt.matchAll(/```([^\n`]*)\n([\s\S]*?)```/g)];
+  let js = null, reg = [];
+  for (const [, rawLang, c] of blocs) {
+    const l = rawLang.trim().toLowerCase();
+    if (/^json\b/.test(l) || (!l && c.trim().startsWith('{'))) js = c;
+    else if (!l || /^(r[eè]gles?|rules?|txt|text)\b/.test(l)) reg.push(c);
+  }
+  if (!blocs.length && txt.trim().startsWith('{')) js = txt;
+  let o = {};
+  if (js) {
+    try { o = JSON.parse(js); }
+    catch (e) { return 'Le bloc json est mal écrit : ' + e.message; }
+    if (!o || typeof o !== 'object' || Array.isArray(o))
+      return 'Le bloc json doit contenir un objet { ... }.';
+  }
+  if (!js && !reg.length) return 'Aucun bloc ```regles ou ```json trouvé '
+    + 'dans la réponse.';
+  const fait = [];
+  if (Array.isArray(o.segs)) {
+    SG = o.segs.map(g => ({t: 'cyl', L: 20, a: 0, nr: '', ps: 8, s0: 0, n: '',
+      inc: '', cut: '', cv: '', ...g}));
+    fait.push(`profil (${SG.length} forme${SG.length > 1 ? 's' : ''})`);
+  }
+  if (Array.isArray(o.nerv)) {
+    NV = o.nerv.map(g => ({t: 4, n: 1, a: 0, z1: '', z2: '', j: 0, ...g}));
+    fait.push(`${NV.length} groupe(s) de nervures`);
+  }
+  if (Array.isArray(o.man)) { man = new Set(o.man.map(String));
+    fait.push('clics'); }
+  const ta = $('#regles');
+  if (typeof o.regles === 'string') { ta.value = o.regles;
+    fait.push('règles remplacées'); }
+  const ajout = [o.regles_ajout, ...reg].filter(x => typeof x === 'string'
+    && x.trim()).map(x => x.trim());
+  if (ajout.length) {
+    ta.value = (ta.value.trim() ? ta.value.trimEnd() + '\n' : '')
+      + ajout.join('\n');
+    fait.push(`${ajout.join('\n').split('\n').length} ligne(s) de règles`);
+  }
+  for (const e of $$('aside [name]')) {
+    if (!(e.name in o)) continue;
+    const v = o[e.name];
+    if (e.type === 'radio') e.checked = String(v) === e.value;
+    else if (e.type === 'checkbox') e.checked = !!v;
+    else e.value = v;
+    if (e.type !== 'radio' || e.checked) fait.push(NOMS[e.name] || e.name);
+  }
+  formes(); nervs(); badge(); planifie();
+  return fait.length ? 'Appliqué : ' + fait.join(', ') + '.'
+    : 'Rien à appliquer dans cette réponse.';
+}
+$('#ia-appliquer').onclick = () => {
+  const t = $('#ia-rep').value;
+  $('#ia-retour').textContent = t.trim() ? appliquer(t)
+    : 'Colle d\'abord la réponse de l\'assistant.';
+};
+
+/* la page parle-t-elle à la bonne version de billes.py ? */
+const VERSION = '3.5';
+if (location.protocol !== 'file:') Promise.race([
+  fetch('/ping').then(r => r.text()),
+  new Promise(ok => setTimeout(() => ok('MUET'), 5000))])
+  .then(t => {
+    if (t === 'MUET') return bandeauErreur('Le programme Python ne répond '
+      + 'pas (souvent une ancienne version de billes.py restée bloquée). '
+      + 'Ferme toutes les fenêtres noires de Python, relance la dernière '
+      + 'version de billes.py, puis recharge la page (F5).', true);
+    let v = null;
+    try { v = JSON.parse(t).version; } catch (e) {}
+    if (v !== VERSION) bandeauErreur('Une ancienne version de billes.py '
+      + 'tourne à cette adresse (' + (v || 'version inconnue') + ', la page '
+      + 'attend la ' + VERSION + '). Ferme toutes les fenêtres noires de '
+      + 'Python, remplace billes.py par la dernière version, puis relance-le.',
+      true);
+  }).catch(() => {});
+
+formes(); nervs();
+requestAnimationFrame(() => { dessine(); calc(); });
+</script>
+</body>
+</html>
+'''
+
+
+if __name__ == '__main__':
+    lancer()
