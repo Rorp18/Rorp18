@@ -24,7 +24,7 @@ ICI = os.path.dirname(os.path.abspath(__file__))
 DOSSIER = os.path.join(ICI, 'export_billes')       # fichiers exportes
 GUIDE = os.path.join(ICI, 'ASSISTANT_IA.md')       # manuel perso (option)
 E = 1e-6                                 # tolerance numerique
-VERSION = '4.1'                          # doit valoir celle de la page
+VERSION = '4.2'                          # doit valoir celle de la page
 MAXB = 150000                            # plafond de billes calculees
 ETAT = {'n': 0, 'n3d': 0}                # numero du dernier calcul demande
 
@@ -787,7 +787,7 @@ def fichier_pts(res):
 
 # ==== SECTION 3 bis : BETA 3D, BILLES ENTRE DEUX PAROIS ==============
 PROGRES = {}                              # avancement du calcul 3D en cours
-CACHE3D = {'cle': None, 'pts': None, 'info': None}   # dernier placement
+CACHE3D = {'cle': None, 'pts': None, 'info': None, 'W': None}  # memoire
 GEO3D = ('d', 'jeu', 'jp', 'di', 'di2', 'de', 'de2', 'z0', 'h')
 
 
@@ -824,46 +824,65 @@ def parois(P):
 
 def entre_parois(P):
     """BETA : remplit de billes (plusieurs couches) le volume entre deux
-    parois coaxiales (cylindres ou cones). Le placement (long) est garde en
-    memoire : changer un retrait ou cliquer une bille ne le refait pas."""
+    parois coaxiales : cylindres / cones (forme 'simple') ou profils
+    quelconques (forme 'libre'). Le placement (long) est garde en memoire :
+    changer un retrait ou cliquer une bille ne le refait pas."""
     t0 = time.time()
-    W, jeu = parois(P), max(num(P.get('jeu')), 0)
-    d, H = W['d'], num(P.get('h'))
-    zs = (W['zmin'], (W['zmin'] + W['zmax']) / 2, W['zmax'])
-    if d <= 0 or W['piece'][2] + W['piece'][3] <= 0 or H <= 0:
-        return {'err': 'Indique le Ø extérieur, la hauteur et le '
-                'diamètre des billes (plus grands que 0).'}
-    if W['zmax'] < W['zmin'] - E or all(W['B'](z) < W['A'](z) - E
-                                         for z in zs):
-        return {'err': 'Les billes ne rentrent pas : espace trop petit pour '
-                'ce diamètre (et ces jeux).'}
-    if W['vol'] * 0.75 / (math.pi * d ** 3 / 6) > MAXB:
-        raise Trop()
-    cle = json.dumps([num(P.get(k)) if k not in ('di2', 'de2') else
-                      str(P.get(k, '')).strip() for k in GEO3D])
+    jeu = max(num(P.get('jeu')), 0)
+    libre = P.get('forme') == 'libre'
+    if libre:
+        cle = json.dumps(['libre'] + [P.get(k) for k in (
+            'd', 'jeu', 'jp', 'pint', 'pext', 'entree')], sort_keys=True)
+    else:
+        cle = json.dumps([num(P.get(k)) if k not in ('di2', 'de2') else
+                          str(P.get(k, '')).strip() for k in GEO3D])
     repris = CACHE3D['cle'] == cle
-    if not repris:
+    if repris:
+        W = CACHE3D['W']
+    else:
+        if libre:
+            if num(P.get('d')) <= 0:
+                return {'err': 'Indique le diamètre des billes (plus grand '
+                        'que 0).'}
+            W = forme_libre(P, num(P.get('d')) + jeu)
+            if 'err' in W:
+                return W
+        else:
+            W, H = parois(P), num(P.get('h'))
+            zs = (W['zmin'], (W['zmin'] + W['zmax']) / 2, W['zmax'])
+            if W['d'] <= 0 or W['piece'][2] + W['piece'][3] <= 0 or H <= 0:
+                return {'err': 'Indique le Ø extérieur, la hauteur et le '
+                        'diamètre des billes (plus grands que 0).'}
+            if W['zmax'] < W['zmin'] - E or all(
+                    W['B'](z) < W['A'](z) - E for z in zs):
+                return {'err': 'Les billes ne rentrent pas : espace trop '
+                        'petit pour ce diamètre (et ces jeux).'}
+        if W['vol'] * 0.75 / (math.pi * W['d'] ** 3 / 6) > MAXB:
+            raise Trop()
         PROGRES.clear()
-        g = d + jeu
-        essais = []
-        for nom, sens in (('couches depuis l\'extérieur', -1),
-                          ('couches depuis l\'intérieur', 1)):
-            essais.append((nom, [
-                (r * math.cos(ph + 2 * math.pi * j / m),
-                 r * math.sin(ph + 2 * math.pi * j / m), z, k)
-                for r, z, m, ph, k in coques(W, g, sens, P)
-                for j in range(m)]))
-        essais.append(('empilement compact', max(
-            (reseau(W, g, ox * g, oy * g, rot, P)
-             for ox, oy, rot in ((0, 0, 0), (.33, 0, .3), (0, .25, .7),
-                                 (.5, .2, 1.1), (.15, .4, .15), (.4, .4, .5))),
-            key=len)))
+        g = W['d'] + jeu
+        if libre:
+            essais = essais_libres(W, g, P)
+        else:
+            essais = []
+            for nom, sens in (('couches depuis l\'extérieur', -1),
+                              ('couches depuis l\'intérieur', 1)):
+                essais.append((nom, [
+                    (r * math.cos(ph + 2 * math.pi * j / m),
+                     r * math.sin(ph + 2 * math.pi * j / m), z, k)
+                    for r, z, m, ph, k in coques(W, g, sens, P)
+                    for j in range(m)]))
+            essais.append(('empilement compact', max(
+                (reseau(W, g, ox * g, oy * g, rot, P)
+                 for ox, oy, rot in ((0, 0, 0), (.33, 0, .3), (0, .25, .7),
+                                     (.5, .2, 1.1), (.15, .4, .15),
+                                     (.4, .4, .5))), key=len)))
         meth, pts = max(essais, key=lambda x: len(x[1]))
-        CACHE3D.update(cle=None, pts=pts, info=dict(
+        CACHE3D.update(cle=None, pts=pts, W=W, info=dict(
             methode=meth, essais=[[nom, len(p)] for nom, p in essais],
             temps_placement=round(time.time() - t0, 1)))
         CACHE3D['cle'] = cle                  # seulement si tout a abouti
-    pts = CACHE3D['pts']
+    d, pts = W['d'], CACHE3D['pts']
     st = retraits3d(pts, P, d, W, cle if P.get('cle_man') == cle else None)
     garde = [p[:3] for p, s in zip(pts, st) if s in (0, 3)]
     n, dmin = contacts(garde, d)
@@ -876,6 +895,9 @@ def entre_parois(P):
            'taux': round(100 * len(garde) * math.pi * d ** 3 / 6 / W['vol'],
                          1) if W['vol'] > 0 else 0,
            'temps': round(time.time() - t0, 1), 'piece': W['piece'], 'd': d}
+    if libre:
+        res.update((k, W[k]) for k in ('contour', 'cercles', 'exclus',
+                                       'nexclus', 'warn', 'hs'))
     res.update(CACHE3D['info'])
     return res
 
@@ -1062,6 +1084,512 @@ def pts_3d(res, P):
                    for p in res['points'] if p[4] in (0, 3))
 
 
+# ==== SECTION 3 ter : BETA 3D, FORME LIBRE (profils quelconques) =====
+class Bords(object):
+    """Cotes du contour (r1, z1, r2, z2) dans la coupe : distance mini
+    (cases de cote S, recherche en anneaux) et test interieur (rayon
+    horizontal, cotes ranges par bandes de hauteur S)."""
+
+    def __init__(self, cotes, S):
+        self.S, self.c, self.cases, self.bandes = S, cotes, {}, {}
+        q4 = S / 4
+        for n, (r1, z1, r2, z2) in enumerate(cotes):
+            k = int(math.hypot(r2 - r1, z2 - z1) / q4) + 1
+            vus = set()
+            for q in range(k + 1):            # points tous les S/4, +- S/4
+                r, z = r1 + (r2 - r1) * q / k, z1 + (z2 - z1) * q / k
+                for a in (-q4, q4):
+                    for b in (-q4, q4):
+                        vus.add((int(math.floor((r + a) / S)),
+                                 int(math.floor((z + b) / S))))
+            for c in vus:
+                self.cases.setdefault(c, []).append(n)
+            for b in range(int(math.floor(min(z1, z2) / S)),
+                           int(math.floor(max(z1, z2) / S)) + 1):
+                self.bandes.setdefault(b, []).append(n)
+        cl = list(self.cases) or [(0, 0)]
+        self.boite = (min(c[0] for c in cl), max(c[0] for c in cl),
+                      min(c[1] for c in cl), max(c[1] for c in cl))
+
+    def d2(self, r, z, n):
+        r1, z1, r2, z2 = self.c[n]
+        ur, uz = r2 - r1, z2 - z1
+        L = ur * ur + uz * uz
+        f = 0. if L < 1e-18 else max(0., min(1., ((r - r1) * ur +
+                                                  (z - z1) * uz) / L))
+        a, b = r - r1 - f * ur, z - z1 - f * uz
+        return a * a + b * b
+
+    def proche(self, r, z, s):
+        """Un cote a moins de s ?"""
+        S, s2 = self.S, s * s
+        X, Z, k = int(math.floor(r / S)), int(math.floor(z / S)), \
+            int(s / S) + 1
+        for i in range(X - k, X + k + 1):
+            for j in range(Z - k, Z + k + 1):
+                for n in self.cases.get((i, j), ()):
+                    if self.d2(r, z, n) < s2:
+                        return True
+        return False
+
+    def dist(self, r, z):
+        """Distance au cote le plus proche."""
+        if not self.c:
+            return 1e18
+        S = self.S
+        X, Z = int(math.floor(r / S)), int(math.floor(z / S))
+        x0, x1, y0, y1 = self.boite
+        kmax = max(X - x0, x1 - X, Z - y0, y1 - Z) + 1
+        best, vus, k = 1e36, set(), 0
+        while True:
+            for i in range(-k, k + 1):
+                for j in ((-k, k) if abs(i) < k else range(-k, k + 1)):
+                    for n in self.cases.get((X + i, Z + j), ()):
+                        if n not in vus:
+                            vus.add(n)
+                            best = min(best, self.d2(r, z, n))
+            if best <= (k * S) ** 2 or k > kmax:
+                return math.sqrt(best)
+            k += 1
+
+    def dedans(self, r, z):
+        n = 0
+        for q in self.bandes.get(int(math.floor(z / self.S)), ()):
+            r1, z1, r2, z2 = self.c[q]
+            if (z1 > z) != (z2 > z) and \
+                    r1 + (z - z1) * (r2 - r1) / (z2 - z1) > r:
+                n += 1
+        return n % 2 == 1
+
+
+def coupe_seg(a, b, c, d):
+    """Les segments ab et cd se coupent-ils (hors extremites) ?"""
+    def o(p, q, r):
+        return (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+    e = 1e-9
+    return (o(a, b, c) * o(a, b, d) < -e and o(c, d, a) * o(c, d, b) < -e)
+
+
+def forme_libre(P, g):
+    """Volume entre deux profils de revolution quelconques (memes formes
+    que la page principale : cylindre, cone, zone plate, arc), fermes en
+    haut et en bas par un trait droit. Renvoie le contour, les tests de
+    position des centres et la zone accessible depuis l'entree choisie :
+    une poche derriere un passage plus etroit qu'une bille reste vide."""
+    d, jp = num(P.get('d')), max(num(P.get('jp')), 0)
+    c, warn = d / 2 + jp, []
+
+    def profil(w, nom):
+        tron = construire(w.get('segs') or [], abs(num(w.get('d0'))) / 2,
+                          num(w.get('z0')), warn)
+        pts = []
+        for p in trace(tron):
+            if not pts or math.hypot(p[0] - pts[-1][0],
+                                     p[1] - pts[-1][1]) > 1e-7:
+                pts.append((p[0], p[1]))
+        jonctions = [point(t, 0)[:2] for t in tron] + \
+            ([point(tron[-1], tron[-1]['l'])[:2]] if tron else [])
+        return pts, jonctions
+    wi, we = P.get('pint') or {}, P.get('pext') or {}
+    Pe, Je = profil(we, 'ext')
+    if len(Pe) < 2:
+        return {'err': 'Paroi extérieure : ajoute au moins une forme.'}
+    sans = bool(wi.get('aucune'))
+    if sans:
+        ferme = math.hypot(Pe[0][0] - Pe[-1][0], Pe[0][1] - Pe[-1][1]) < 1e-6
+        Pi, Ji = ([] if ferme else [(0., Pe[0][1]), (0., Pe[-1][1])]), []
+    else:
+        Pi, Ji = profil(wi, 'int')
+        if len(Pi) < 2:
+            return {'err': 'Paroi intérieure : ajoute au moins une forme, '
+                    'ou coche « aucune ».'}
+    if min(p[0] for p in Pi + Pe) < -1e-6:
+        return {'err': 'Un profil passe de l\'autre côté de l\'axe '
+                '(rayon négatif) : vérifie les formes.', 'warn': warn}
+    Pi = [(max(r, 0.), z) for r, z in Pi]
+    Pe = [(max(r, 0.), z) for r, z in Pe]
+    cotes = []                                # (r1, z1, r2, z2, nature)
+
+    def chaine(L, nat):
+        for a, b in zip(L, L[1:]):
+            if math.hypot(b[0] - a[0], b[1] - a[1]) > 1e-9:
+                cotes.append((a[0], a[1], b[0], b[1], nat))
+    if Pi:
+        chaine(Pi, 'axe' if sans else 'int')
+        chaine([Pi[-1], Pe[-1]], 'haut')
+    chaine(Pe[::-1], 'ext')
+    if Pi:
+        chaine([Pe[0], Pi[0]], 'bas')
+    n = len(cotes)
+    if n > 3000:
+        return {'err': 'Profil trop détaillé.'}
+    for i in range(n):                        # contour qui se recoupe ?
+        a, b = cotes[i][:2], cotes[i][2:4]
+        for j in range(i + 2, n - (1 if i == 0 else 0)):
+            p, q = cotes[j][:2], cotes[j][2:4]
+            if max(a[0], b[0]) < min(p[0], q[0]) or \
+                    max(p[0], q[0]) < min(a[0], b[0]) or \
+                    max(a[1], b[1]) < min(p[1], q[1]) or \
+                    max(p[1], q[1]) < min(a[1], b[1]):
+                continue
+            if coupe_seg(a, b, p, q):
+                return {'err': 'Les parois se croisent : vérifie les deux '
+                        'profils (départs, longueurs, sens).', 'warn': warn}
+    surf = sum(r1 * z2 - r2 * z1 for r1, z1, r2, z2, _ in cotes) / 2
+    vol = 2 * math.pi * abs(sum((z2 - z1) * (r1 * r1 + r1 * r2 + r2 * r2)
+                                for r1, z1, r2, z2, _ in cotes) / 6)
+    if abs(surf) < 1e-9:
+        return {'err': 'Volume vide : vérifie les profils.', 'warn': warn}
+    R = [v for q in cotes for v in (q[0], q[2])]
+    Z = [v for q in cotes for v in (q[1], q[3])]
+    rmin, rmax, zmin, zmax = min(R), max(R), min(Z), max(Z)
+    S = max(g, max(rmax - rmin, zmax - zmin) / 60)
+
+    def bords(*nats):
+        return Bords([q[:4] for q in cotes if q[4] in nats], S)
+    tous = bords('int', 'haut', 'ext', 'bas', 'axe')
+    murs = bords('int', 'haut', 'ext', 'bas')
+
+    def geo(r, z):                            # centre possible (sans entree)
+        return r >= -1e-12 and tous.dedans(r, z) and \
+            not murs.proche(r, z, c - 1e-9)
+    # grille de la coupe : centres possibles, zones reliees entre elles
+    hs = g / 6
+    nr, nz = int((rmax - rmin) / hs) + 2, int((zmax - zmin) / hs) + 2
+    if nr * nz > 90000:
+        hs *= math.sqrt(nr * nz / 90000.)
+        nr, nz = int((rmax - rmin) / hs) + 2, int((zmax - zmin) / hs) + 2
+    r0, z0 = rmin, zmin
+    ok = set()
+    for i in range(nr + 1):
+        veille(P)
+        for j in range(nz + 1):
+            if geo(r0 + i * hs, z0 + j * hs):
+                ok.add((i, j))
+    if not ok:
+        return {'err': 'Les billes ne rentrent pas : espace trop petit '
+                'pour ce diamètre (et ces jeux).', 'warn': warn}
+    zones, zone = [], {}
+    for n0 in ok:                             # zones reliees (8 voisins)
+        if n0 in zone:
+            continue
+        zone[n0], pile, L = len(zones), [n0], []
+        while pile:
+            p = pile.pop()
+            L.append(p)
+            for a in (-1, 0, 1):
+                for b in (-1, 0, 1):
+                    q = (p[0] + a, p[1] + b)
+                    if q in ok and q not in zone:
+                        zone[q] = len(zones)
+                        pile.append(q)
+        zones.append(L)
+    entree = P.get('entree') or 'tout'
+    if entree == 'tout':
+        acces = ok
+        exclus = []
+    else:
+        nat = {'int': ('int', 'axe'), 'haut': ('haut',), 'bas': ('bas',),
+               'ext': ('ext',)}.get(entree, ('int', 'axe'))
+        porte = bords(*nat)
+        if not porte.c:
+            return {'err': {'haut': 'Pas d\'ouverture en haut : les deux '
+                            'parois s\'y rejoignent.',
+                            'bas': 'Pas d\'ouverture en bas : les deux '
+                            'parois s\'y rejoignent.'}.get(
+                entree, 'Entrée introuvable.'), 'warn': warn}
+        bon = set()
+        for k, L in enumerate(zones):
+            for (i, j) in L:
+                if porte.proche(r0 + i * hs, z0 + j * hs, c + 1.5 * hs):
+                    bon.add(k)
+                    break
+        if not bon:
+            return {'err': 'Entrée trop étroite : aucune bille ne peut '
+                    'entrer par là.', 'warn': warn}
+        acces = set(p for k in bon for p in zones[k])
+        exclus = [p for k, L in enumerate(zones) if k not in bon for p in L]
+
+    def pos(r, z):                            # centre possible et accessible
+        if not geo(r, z):
+            return False
+        if acces is ok:
+            return True
+        i, j = int(math.floor((r - r0) / hs)), int(math.floor((z - z0) / hs))
+        return (i, j) in acces or (i + 1, j) in acces or \
+            (i, j + 1) in acces or (i + 1, j + 1) in acces
+    J = [list(p) for p in Ji + Je]
+    J += [[q[0], q[1]] for q in (Pi[:1] + Pi[-1:] + Pe[:1] + Pe[-1:])]
+    return dict(pos=pos, c=c, cotes=cotes, bords=bords, sans=sans, hs=hs,
+                grille=(r0, z0, nr, nz), acces=acces, vol=vol, d=d,
+                warn=warn, zmin=zmin, zmax=zmax, rmin=rmin, rmax=rmax,
+                piece=[rmin, rmin, rmax, rmax, zmin, zmax - zmin],
+                contour=[[round(q[0], 4), round(q[1], 4), q[4]]
+                         for q in cotes],
+                cercles=[[round(a, 4), round(b, 4)] for a, b in J],
+                exclus=[[round(r0 + i * hs, 3), round(z0 + j * hs, 3)]
+                        for i, j in exclus[:6000]], nexclus=len(exclus))
+
+
+def isolignes(F, nr, nz, r0, z0, hs, e):
+    """Lignes de niveau F = e (carres marchants) : [[(r, z), ...]]."""
+    pts, adj = {}, {}
+
+    def pt(k):
+        if k not in pts:
+            t, i, j = k
+            a = F[i][j]
+            b = F[i + 1][j] if t == 'h' else F[i][j + 1]
+            f = (e - a) / (b - a)
+            pts[k] = (r0 + (i + f) * hs, z0 + j * hs) if t == 'h' else \
+                (r0 + i * hs, z0 + (j + f) * hs)
+        return k
+
+    def lie(a, b):
+        adj.setdefault(pt(a), []).append(pt(b))
+        adj.setdefault(b, []).append(a)
+    for i in range(nr):
+        Fi, Fj = F[i], F[i + 1]
+        for j in range(nz):
+            s = (Fi[j] >= e, Fj[j] >= e, Fj[j + 1] >= e, Fi[j + 1] >= e)
+            if s[0] == s[1] == s[2] == s[3]:
+                continue
+            ar = {0: ('h', i, j), 1: ('v', i + 1, j), 2: ('h', i, j + 1),
+                  3: ('v', i, j)}               # bas, droite, haut, gauche
+            coins = ((0, 3), (0, 1), (1, 2), (2, 3))   # aretes de chaque coin
+            seuls = [q for q in range(4) if s[q] != s[(q + 1) % 4] and
+                     s[q] != s[(q + 3) % 4]]
+            if len(seuls) == 4:                 # col : selon le centre
+                m = (Fi[j] + Fj[j] + Fj[j + 1] + Fi[j + 1]) / 4 >= e
+                for q in range(4):
+                    if s[q] != m:
+                        lie(ar[coins[q][0]], ar[coins[q][1]])
+            else:
+                x = [ar[q] for q in range(4) if s[q] != s[(q + 1) % 4]]
+                lie(x[0], x[1])
+    lignes, vus = [], set()
+    for depart in sorted(adj, key=lambda k: len(adj[k]) != 1):
+        if depart in vus:
+            continue
+        L, k, av = [], depart, None
+        while k is not None and k not in vus:
+            vus.add(k)
+            L.append(pts[k])
+            suiv = [q for q in adj[k] if q != av and q not in vus]
+            av, k = k, (suiv[0] if suiv else None)
+        if len(L) > 1:
+            lignes.append(L)
+    return lignes
+
+
+def coques_libres(W, g, base, P, passe):
+    """Couches qui suivent les parois 'base' (lignes de niveau de la
+    distance a ces parois) ; sur chaque couche, anneaux de billes poses
+    l'un apres l'autre le long de la ligne. Renvoie [(r, z, m, ph, k)]."""
+    pos, c, hs = W['pos'], W['c'], W['hs']
+    r0, z0, nr, nz = W['grille']
+    B, T = W['bords'](*base), W['bords']('int', 'haut', 'ext', 'bas', 'axe')
+    if not B.c:
+        return []
+    F = []
+    for i in range(nr + 1):
+        veille(P)
+        F.append([B.dist(r0 + i * hs, z0 + j * hs)
+                  if T.dedans(r0 + i * hs, z0 + j * hs) else -1.
+                  for j in range(nz + 1)])
+    Fmax = max(max(x) for x in F)
+    h = g / 12
+    grille, tout = {}, []
+
+    def libre(T_, gr):
+        X, Z = int(math.floor(T_[0] / g)), int(math.floor(T_[1] / g))
+        for G in (grille, gr):
+            for i in (-1, 0, 1):
+                for j in (-1, 0, 1):
+                    for U in G.get((X + i, Z + j), ()):
+                        if ecart(T_, U) < g - 1e-9:
+                            return False
+        return True
+
+    def anneau(r, z, av, gr):
+        if not pos(r, z):
+            return None
+        M = 1 if r < E else m_max(r, g)
+        for m in ([M] if M <= 3 else [M, M - 1]):
+            phs = []
+            if av:
+                phs = [av[3] + math.pi / (m * av[2] // math.gcd(m, av[2])),
+                       av[3]]
+            for ph in phs + [2 * math.pi / m * q / 8 for q in range(8)]:
+                if libre((r, z, m, ph), gr):
+                    return (r, z, m, ph)
+        return None
+
+    def coque(e, k):
+        gr, out = {}, []
+        for L in isolignes(F, nr, nz, r0, z0, hs, e):
+            veille(P)
+            S = [0.]
+            for a, b in zip(L, L[1:]):
+                S.append(S[-1] + math.hypot(b[0] - a[0], b[1] - a[1]))
+
+            def en(s, _i=[0]):
+                i = min(max(_i[0], 0), len(S) - 2)
+                while i > 0 and S[i] > s:
+                    i -= 1
+                while i < len(S) - 2 and S[i + 1] < s:
+                    i += 1
+                _i[0] = i
+                f = 0. if S[i + 1] <= S[i] else (s - S[i]) / (S[i + 1] - S[i])
+                return (L[i][0] + f * (L[i + 1][0] - L[i][0]),
+                        L[i][1] + f * (L[i + 1][1] - L[i][1]))
+            s, av, tot = 0., None, S[-1]
+            while s <= tot + E:
+                t = anneau(*(en(min(s, tot)) + (av, gr)))
+                if t is None:
+                    s += h
+                    continue
+                lo = max(s - h, av[4] if av else 0.)   # affinage
+                if s > lo:
+                    for _ in range(8):
+                        mi = (lo + s) / 2
+                        rr, zz = en(mi)
+                        if pos(rr, zz) and (rr < E or t[2] <=
+                                            m_max(rr, g)) and \
+                                libre((rr, zz, t[2], t[3]), gr):
+                            s, t = mi, (rr, zz, t[2], t[3])
+                        else:
+                            lo = mi
+                U = t + (k,)
+                out.append(U)
+                gr.setdefault((int(math.floor(U[0] / g)),
+                               int(math.floor(U[1] / g))), []).append(U)
+                av = t + (s,)
+                s += h / 3
+        return out
+    e, k = c * (1 + 1e-7) + 1e-9, 0
+    while e <= Fmax + E:
+        if k == 0:
+            cands = [(e, coque(e, 0))]
+        else:
+            cands = [(e + g * f, coque(e + g * f, k))
+                     for f in (0.8, 0.866, 0.93, 1.0)]
+        sc = [(sum(x[2] for x in o) / ((ee - e) if k else 1), ee, o)
+              for ee, o in cands]
+        best = max(sc, key=lambda x: x[0])
+        if best[2]:
+            for U in best[2]:
+                grille.setdefault((int(math.floor(U[0] / g)),
+                                   int(math.floor(U[1] / g))), []).append(U)
+            tout += best[2]
+            PROGRES.update(billes=sum(x[2] for x in tout), couche=k + 1,
+                           passe=passe)
+            e = best[1]
+        else:
+            e += g * 0.866
+        k += 1
+    return tout
+
+
+def reseau_libre(W, g, P, passe):
+    """Empilement compact (CFC) limite a la zone accessible : pour chaque
+    plan, intervalles de rayon permis (balayage + dichotomie), puis 6
+    decalages / rotations du plan ; on garde le meilleur."""
+    pos, hs = W['pos'], W['hs']
+    rmin, rmax = max(W['rmin'] - hs, 0.), W['rmax'] + hs
+    pas = hs / 2
+
+    def permis(z):
+        out, r, av, deb = [], rmin, False, None
+        while r <= rmax + pas:
+            p = pos(r, z)
+            if p != av:
+                a, b = r - pas, r
+                if r > rmin:
+                    for _ in range(14):
+                        m = (a + b) / 2
+                        if pos(m, z) == p:
+                            b = m
+                        else:
+                            a = m
+                if p:
+                    deb = b if r > rmin else rmin
+                else:
+                    out.append((deb, a))
+                av = p
+            r += pas
+        if av:
+            out.append((deb, rmax))
+        return out
+    zs = sorted(set(W['zmin'] + j * hs for j in range(int((W['zmax'] -
+                                                            W['zmin']) / hs)
+                                                        + 2)))
+    zb = None                                 # 1er plan : au plus bas
+    for z in zs:
+        veille(P)
+        if permis(z):
+            zb = z
+            break
+    if zb is None:
+        return []
+    a = zb - hs
+    for _ in range(14):
+        m = (a + zb) / 2
+        if permis(m):
+            zb = m
+        else:
+            a = m
+    dz, plans, z, k = g * math.sqrt(2. / 3), [], zb, 0
+    while z <= W['zmax'] + E:
+        veille(P)
+        plans.append((z, k, permis(z)))
+        z, k = z + dz, k + 1
+    n = int(rmax / g) + 3
+    best = []
+    for ox, oy, rot in ((0, 0, 0), (.33, 0, .3), (0, .25, .7),
+                        (.5, .2, 1.1), (.15, .4, .15), (.4, .4, .5)):
+        co, si, out = math.cos(rot), math.sin(rot), []
+        for z, k, I in plans:
+            veille(P)
+            if not I:
+                continue
+            sx, sy = ((0, 0), (g / 2, g / (2 * math.sqrt(3))),
+                      (g, g / math.sqrt(3)))[k % 3]
+            for j in range(-2 * n, 2 * n + 1):
+                v = j * g * math.sqrt(3) / 2 + sy + oy * g
+                for i in range(-2 * n, 2 * n + 1):
+                    u = (i + j / 2.) * g + sx + ox * g
+                    x, y = u * co - v * si, u * si + v * co
+                    r = math.hypot(x, y)
+                    for a, b in I:
+                        if a <= r <= b:
+                            out.append((x, y, z, k))
+                            break
+        if len(out) > len(best):
+            best = out
+        PROGRES.update(billes=len(best), passe=passe)
+    return [p for p in best if pos(math.hypot(p[0], p[1]), p[2])]
+
+
+def essais_libres(W, g, P):
+    """Rangements essayes pour une forme libre."""
+    bases = [('couches depuis les parois', ('int', 'haut', 'ext', 'bas'))]
+    bases.append(('couches depuis l\'extérieur', ('ext',)))
+    if not W['sans']:
+        bases.append(('couches depuis l\'intérieur', ('int',)))
+    nb = len(bases) + 1
+    PROGRES.update(passes=nb)
+    essais = []
+    for q, (nom, base) in enumerate(bases, 1):
+        essais.append((nom, [
+            (r * math.cos(ph + 2 * math.pi * j / m),
+             r * math.sin(ph + 2 * math.pi * j / m), z, k)
+            for r, z, m, ph, k in coques_libres(W, g, base, P, q)
+            for j in range(m)]))
+    essais.append(('empilement compact', reseau_libre(W, g, P, nb)))
+    return essais
+
+
 # ==== SECTION 4/5 : SERVEUR LOCAL (pilotage depuis la page) ==========
 DERNIER = {'res': None, 'nom': 'billes'}
 DERNIER3D = {'res': None, 'P': {}}        # dernier calcul de la page Beta 3D
@@ -1134,6 +1662,12 @@ class Page(BaseHTTPRequestHandler):
                               'text/html')
         if chemin == '/progres3d':
             return self.envoi(json.dumps(PROGRES))
+        if chemin == '/profil':              # profil de la page principale
+            P = DERNIER.get('P') or {}
+            return self.envoi(json.dumps(
+                {k: P.get(k) for k in ('segs', 'r0', 'z0')} if P.get('segs')
+                else {'err': 'Calcule d\'abord un profil sur la page '
+                      'principale (même onglet du navigateur ou non).'}))
         if chemin == '/dl/pts3d':
             P = DERNIER3D['P']
             return self.envoi(pts_3d(DERNIER3D['res'], P) if DERNIER3D['res']
@@ -1184,7 +1718,7 @@ class Page(BaseHTTPRequestHandler):
             print('[billes] erreur de calcul : %s: %s' % (type(x).__name__, x))
             res = {'billes': [], 'err': ['erreur de calcul : %s' % x]}
         nom = re.sub(r'[^\w-]', '_', P.get('nom') or 'billes')
-        DERNIER.update(res=res, nom=nom)
+        DERNIER.update(res=res, nom=nom, P=P)
         if chemin == '/export' and res.get('billes'):
             contenu = fichier_pts(res)
             if contenu:
@@ -3294,7 +3828,7 @@ $('#ia-appliquer').onclick = () => {
 };
 
 /* la page parle-t-elle à la bonne version de billes.py ? */
-const VERSION = '4.1';
+const VERSION = '4.2';
 if (location.protocol !== 'file:') Promise.race([
   fetch('/ping').then(r => r.text()),
   new Promise(ok => setTimeout(() => ok('MUET'), 5000))])
@@ -3415,6 +3949,23 @@ main{display:grid;height:100vh;min-height:0;padding:10px;gap:10px;
 .nerv .ligne{min-height:32px;font-size:13px}
 .btn.petit{padding:3px 9px;font-size:12.5px}
 .btn.lien{border:0;background:none;color:var(--rouge);padding:2px 4px}
+.seg.large{display:flex;width:100%;margin:2px 0 6px}
+.seg.large label{flex:1}
+select{font:inherit;color:inherit;border:1px solid var(--trait);border-radius:3px;
+  background:var(--blanc);padding:4px 5px}
+.paroi{border:1px solid var(--trait);border-radius:3px;background:var(--blanc);
+  padding:4px 9px 8px;margin:8px 0}
+.paroi .ptitre{display:flex;justify-content:space-between;align-items:center;
+  padding:3px 0 4px;font-size:13.5px}
+.coche{display:block;font-size:13px;margin:2px 0 4px}
+.fo{display:grid;grid-template-columns:24px 1fr 76px 62px 22px;gap:4px;
+  align-items:center;padding:5px 0;border-top:1px solid #E6E9EC}
+.fo .num{font-weight:600;font-size:12px;color:var(--gris)}
+.fo .in{width:auto}
+.fo .arret{grid-column:2/6;display:flex;gap:4px;align-items:center;font-size:12px;
+  color:var(--gris)}
+.fo .arret .in{width:76px}
+.fo .btn.lien{font-size:16px;padding:0}
 .boutons{display:flex;gap:6px;margin-top:8px;flex-wrap:wrap}
 #toast{position:fixed;right:16px;bottom:16px;max-width:520px;
   background:var(--encre);color:#fff;padding:10px 14px;border-radius:3px;
@@ -3429,6 +3980,23 @@ main{display:grid;height:100vh;min-height:0;padding:10px;gap:10px;
     couches, cylindres ou cônes · <a href="/">page principale</a></p>
 
   <h3>Le volume à remplir</h3>
+  <div class="seg large" role="radiogroup" aria-label="Forme du volume">
+    <label><input type="radio" name="forme" value="simple" checked><span>Cylindres, cônes</span></label>
+    <label><input type="radio" name="forme" value="libre"><span>Profils libres</span></label></div>
+  <div id="f-libre" hidden>
+  <div class="ligne"><label for="p-entree">Les billes arrivent par</label><select
+    id="p-entree" name="entree"><option value="int">l'alésage</option><option
+    value="haut">le haut</option><option value="bas">le bas</option><option
+    value="tout">partout</option></select></div>
+  <p class="aide" style="margin-top:2px">Une poche derrière un passage plus
+    étroit qu'une bille reste vide (en rouge dans la coupe).</p>
+  <div class="paroi" id="w-int"></div>
+  <div class="paroi" id="w-ext"></div>
+  <p class="aide">Formes comme sur la page principale, de bas en haut. Arc :
+    rayon, angle + bombé (vers l'axe), − creux. Haut et bas fermés par un
+    trait droit entre les deux parois.</p>
+  </div>
+  <div id="f-simple">
   <div class="tete"><span>en bas</span><span>en haut</span></div>
   <div class="ligne"><label for="p-di">Ø intérieur</label><span class="duo"><span
     class="in"><input id="p-di" name="di" value="60" placeholder="0 = sans"><i>mm</i></span><span
@@ -3440,6 +4008,7 @@ main{display:grid;height:100vh;min-height:0;padding:10px;gap:10px;
     id="p-h" name="h" value="40"><i>mm</i></span></div>
   <div class="ligne"><label for="p-z0">Départ en z</label><span class="in"><input
     id="p-z0" name="z0" value="0"><i>mm</i></span></div>
+  </div>
 
   <h3>La bille</h3>
   <div class="ligne"><label for="p-d">Diamètre (Ø)</label><span class="in"><input
@@ -3573,6 +4142,84 @@ $('#p-d').addEventListener('input', e => {
   const v = calcTexte(e.target.value); if (v) $('#p-rb').value = String(+(v / 2).toFixed(6));
 });
 
+/* ---------- profils libres : deux parois, formes de bas en haut ---------- */
+const TYP = {cyl: ['Cylindre', 'Longueur'], cone: ['Cône', 'Longueur'],
+  plat: ['Zone plate', 'Longueur'], arc: ['Arc', 'Rayon']};
+const forme = (t, L, a = 0) => ({t, L: String(L), a: String(a), cut: '', cv: ''});
+const PR = {
+  int: {aucune: false, d0: '60', z0: '0', segs: [forme('cyl', 40)]},
+  ext: {d0: '100', z0: '0', segs: [forme('cyl', 30), forme('arc', 10, 90)]}
+};
+const att = v => String(v == null ? '' : v).replace(/&/g, '&amp;').replace(/"/g, '&quot;');
+function paroi(w) {
+  const p = PR[w], sans = w === 'int' && p.aucune;
+  $('#w-' + w).innerHTML = `<div class="ptitre"><b>Paroi ${w === 'int' ? 'intérieure'
+    : 'extérieure'}</b><button type="button" class="btn petit" data-a="prendre"
+    title="Reprendre le dernier profil calculé sur la page principale">← page principale</button></div>`
+    + (w === 'int' ? `<label class="coche"><input type="checkbox" data-k="aucune"${
+      sans ? ' checked' : ''}> aucune : le volume va jusqu'à l'axe</label>` : '')
+    + (sans ? '' : `<div class="ligne"><label>Départ : Ø, z</label><span class="duo"><span
+      class="in"><input data-k="d0" value="${att(p.d0)}" aria-label="Ø de départ"><i>mm</i></span><span
+      class="in"><input data-k="z0" value="${att(p.z0)}" aria-label="z de départ"><i>mm</i></span></span></div>`
+    + p.segs.map((g, i) => `<div class="fo" data-i="${i}"><span class="num">F${i + 1}</span><select
+      data-s="t" aria-label="Type de F${i + 1}">${Object.keys(TYP).map(t => `<option value="${t}"${
+      t === g.t ? ' selected' : ''}>${TYP[t][0]}</option>`).join('')}</select><span class="in"><input
+      data-s="L" value="${att(g.L)}" title="${TYP[g.t][1]}" aria-label="${TYP[g.t][1]}"><i>mm</i></span>${
+      g.t === 'cone' || g.t === 'arc' ? `<span class="in"><input data-s="a" value="${att(g.a)
+      }" title="Angle" aria-label="Angle"><i>°</i></span>` : '<span></span>'}<button type="button"
+      class="btn lien" data-a="x" title="Supprimer F${i + 1}">×</button><div class="arret">s'arrête<select
+      data-s="cut">${[['', g.t === 'arc' ? 'à son angle' : 'à sa longueur'], ['z', 'à la hauteur z ='],
+      ['r', 'au rayon r =']].map(([v, t]) => `<option value="${v}"${v === (g.cut || '') ? ' selected'
+      : ''}>${t}</option>`).join('')}</select>${g.cut ? `<span class="in"><input data-s="cv" value="${
+      att(g.cv)}"><i>mm</i></span>` : ''}</div></div>`).join('')
+    + `<div class="boutons"><button type="button" class="btn petit" data-a="ajout">+ Forme au-dessus</button></div>`);
+}
+function parois() { paroi('int'); paroi('ext'); }
+$('#f-libre').addEventListener('input', e => {
+  const b = e.target.closest('.paroi'); if (!b) return;
+  const p = PR[b.id.slice(2)], k = e.target.dataset.k, s = e.target.dataset.s;
+  if (k === 'aucune') { p.aucune = e.target.checked; return paroi('int'); }
+  if (k) p[k] = e.target.value;
+  if (s) {
+    const g = p.segs[+e.target.closest('.fo').dataset.i];
+    g[s] = e.target.value;
+    if (s === 't') { if (g.t === 'arc' && !+g.a) g.a = '90';
+      if (g.t === 'cone' && !+g.a) g.a = '30'; }
+    if (s === 't' || s === 'cut') paroi(b.id.slice(2));
+  }
+});
+$('#f-libre').addEventListener('click', async e => {
+  const bt = e.target.closest('button[data-a]'), b = e.target.closest('.paroi');
+  if (!bt || !b) return;
+  const w = b.id.slice(2), p = PR[w], a = bt.dataset.a;
+  if (a === 'ajout') { const der = p.segs[p.segs.length - 1];
+    p.segs.push(der ? {...der} : forme('cyl', 10)); }
+  if (a === 'x') p.segs.splice(+bt.closest('.fo').dataset.i, 1);
+  if (a === 'prendre') {
+    try {
+      const r = await (await fetch('/profil')).json();
+      if (r.err) return toast(r.err);
+      Object.assign(p, {aucune: false, d0: String(+(2 * r.r0).toFixed(6)), z0: String(r.z0),
+        segs: r.segs.map(g => ({...g, t: g.t || 'cyl', L: String(g.L == null ? '' : g.L),
+          a: String(g.a == null ? 0 : g.a), cut: g.cut || '', cv: String(g.cv == null ? '' : g.cv)}))});
+      toast('Profil de la page principale repris (' + p.segs.length + ' formes).');
+    } catch (x) { return toast('Programme Python injoignable.'); }
+  }
+  paroi(w);
+});
+function modeForme() {
+  const libre = ($('[name=forme]:checked') || {}).value === 'libre';
+  $('#f-libre').hidden = !libre; $('#f-simple').hidden = libre;
+}
+$$('[name=forme]').forEach(e => e.addEventListener('change', () => { modeForme(); calculer(); }));
+$('#p-entree').addEventListener('change', calculer);
+function profilEnvoye(p) {
+  if (p.aucune) return {aucune: true};
+  return {d0: valeur(p.d0), z0: valeur(p.z0), segs: p.segs.map(g => {
+    const o = {...g}; for (const k of ['L', 'a', 'cv']) o[k] = valeur(g[k]); return o; })};
+}
+parois(); modeForme();
+
 /* ---------- nervures (bandes de matière qui enlèvent des billes) ---------- */
 const CH_NERV = [['n', 'Nombre sur le tour', '', '3'], ['a', 'Angle de la 1re', '°', '0'],
   ['t', 'Épaisseur en bas', 'mm', '4'], ['t2', 'Épaisseur en haut', 'mm', ''],
@@ -3603,8 +4250,9 @@ function params() {
   const o = {};
   for (const e of $$('aside [name]')) {
     if (e.type === 'radio') { if (e.checked) o[e.name] = e.value; }
-    else o[e.name] = e.name === 'nom' ? e.value : valeur(e.value);
+    else o[e.name] = e.name === 'nom' || e.tagName === 'SELECT' ? e.value : valeur(e.value);
   }
+  if (o.forme === 'libre') { o.pint = profilEnvoye(PR.int); o.pext = profilEnvoye(PR.ext); }
   o.nerv = $$('.nerv').map(b => { const g = {};
     for (const e of b.querySelectorAll('[data-n]')) g[e.dataset.n] = valeur(e.value);
     return g; });
@@ -3634,7 +4282,7 @@ async function calculer() {
     try {
       const p = await (await fetch('/progres3d')).json();
       if (p.billes != null) $('#occupe').textContent = `Calcul en cours… essai ${
-        p.passe || 1} sur 3, ${p.billes.toLocaleString('fr-FR')} billes`;
+        p.passe || 1} sur ${p.passes || 3}, ${p.billes.toLocaleString('fr-FR')} billes`;
     } catch (e) {}
   }, 400);
   let r;
@@ -3652,7 +4300,8 @@ async function calculer() {
       $('#occupe').textContent = 'Calcul en cours…'; }
   }
   if (ac !== ctrl || r.abandon) return;
-  if (r.err) { message(Array.isArray(r.err) ? r.err.join('\n') : r.err, true); return; }
+  if (r.err) { message((Array.isArray(r.err) ? r.err.join('\n') : r.err)
+    + (r.warn && r.warn.length ? '\n' + r.warn.join(' ; ') : ''), true); return; }
   if (r.cle !== CLE) { MAN.clear(); CLE = r.cle; }     // nouveau placement : clics perdus
   majClics();
   R = r; bilan(); dessine();
@@ -3668,6 +4317,8 @@ function bilan() {
     e[0] + ' ' + nf(e[1])).join(', ')}). `
     + (R.repris ? `Placement repris (calculé en ${nf(R.temps_placement)} s).`
       : `Calcul en ${nf(R.temps)} s.`)
+    + (R.nexclus ? '\nZone trop étroite depuis l\'entrée : laissée vide (en rouge dans la coupe).' : '')
+    + (R.warn && R.warn.length ? '\nAttention : ' + R.warn.join(' ; ') : '')
     + (R.dmin == null ? '' : `\nDistance mini entre 2 centres : ${nf(R.dmin)} mm `
     + `→ dans Creo, une sphère de rayon ${nf(R.dmin / 2)} mm maxi ne touche pas sa voisine.`));
 }
@@ -3702,7 +4353,8 @@ function vue3d() {
   const cache = (X, Y) => quart && -X * sy - Y * cy   // quart face a nous
     > Math.SQRT1_2 * Math.hypot(X, Y);
   x.strokeStyle = '#9AA5B1'; x.lineWidth = 1;          // contours des parois
-  for (const [r, z] of [[ib, z0], [ih, z0 + Hp], [eb, z0], [eh, z0 + Hp]]) if (r > 0) {
+  const cercles = R.cercles || [[ib, z0], [ih, z0 + Hp], [eb, z0], [eh, z0 + Hp]];
+  for (const [r, z] of cercles) if (r > 0) {
     x.beginPath();
     for (let i = 0; i <= 96; i++) { const t = 2 * Math.PI * i / 96,
         p = proj(r * Math.cos(t), r * Math.sin(t), z);
@@ -3726,9 +4378,47 @@ function vue3d() {
   }
   VUS = L.map(([X, Y, p, c, s, i]) => [X, Y, s, i]); VUS.rayon = [r, pt];
 }
+function coupeLibre(x, W, H) {
+  const [, , , Re, z0, Hp] = R.piece, d = R.d, ep = Math.max(2, Re * .08);
+  const k = Math.min((W - 40) / (2 * (Re + ep)), (H - 40) / (Hp + 2 * ep));
+  const X = r => W / 2 + r * k, Y = z => H / 2 + (z0 + Hp / 2 - z) * k;
+  const c = document.createElement('canvas'); c.width = c.height = 9;   // hachures
+  const g = c.getContext('2d'); g.strokeStyle = '#A3AEB9';
+  g.beginPath(); g.moveTo(0, 9); g.lineTo(9, 0); g.stroke();
+  x.fillStyle = x.createPattern(c, 'repeat');
+  x.fillRect(X(-Re - ep), Y(z0 + Hp + ep), 2 * (Re + ep) * k, (Hp + 2 * ep) * k);
+  const C = R.contour, ent = $('#p-entree').value;
+  for (const s of [1, -1]) {                       // le vide : la cavite
+    x.beginPath(); C.forEach(([r, z], i) => i ? x.lineTo(X(s * r), Y(z)) : x.moveTo(X(s * r), Y(z)));
+    x.closePath(); x.fillStyle = '#F7F8F9'; x.fill();
+  }
+  const porte = {int: ['int', 'axe'], haut: ['haut'], bas: ['bas']}[ent] || [];
+  for (const s of [1, -1]) C.forEach(([r, z, n], i) => {
+    if (n === 'axe') return;
+    const [r2, z2] = C[(i + 1) % C.length];
+    x.beginPath(); x.moveTo(X(s * r), Y(z)); x.lineTo(X(s * r2), Y(z2));
+    x.strokeStyle = porte.includes(n) ? '#A87A24' : '#1C2632';
+    x.lineWidth = porte.includes(n) ? 2.5 : 1.5; x.stroke();
+  });
+  x.fillStyle = 'rgba(181,48,42,.28)';             // poches inaccessibles
+  const t = Math.max(1, R.hs * k);
+  for (const [r, z] of R.exclus || []) for (const s of [1, -1])
+    x.fillRect(X(s * r) - t / 2, Y(z) - t / 2, t, t);
+  x.strokeStyle = '#5D6A77'; x.lineWidth = 1; x.setLineDash([16, 3, 2, 3]);
+  x.beginPath(); x.moveTo(X(0), Y(z0 + Hp + ep) - 8); x.lineTo(X(0), Y(z0 - ep) + 8); x.stroke();
+  x.setLineDash([]);
+  for (const p of R.points) {
+    const q = (d / 2) ** 2 - p[1] ** 2;
+    if (q <= 0) continue;
+    x.beginPath(); x.arc(X(p[0]), Y(p[2]), Math.max(.8, Math.sqrt(q) * k), 0, 2 * Math.PI);
+    if (GARDE(p[4])) { x.fillStyle = coul(p[3]); x.fill(); }
+    else { x.strokeStyle = '#9AA5B1'; x.lineWidth = .8; x.stroke(); }
+  }
+}
 function coupe() {
   const [x, W, H] = toile('#cp');
   if (!R || W < 40) return;
+  if (R.contour) return coupeLibre(x, W, H);
   const [ib, ih, eb, eh, z0, Hp] = R.piece, d = R.d, Re = Math.max(eb, eh),
     ep = Math.max(2, Re * .08);
   const k = Math.min((W - 40) / (2 * (Re + ep)), (H - 40) / Hp);

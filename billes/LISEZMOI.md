@@ -21,7 +21,11 @@ Seul Python 3.5 ou plus récent est nécessaire (aucune installation).
 **Bêta 3D** (lien en haut de la page, ou adresse `/3d`) : remplit de billes,
 en plusieurs couches, le volume entre deux parois coaxiales (cylindres ou
 cônes : Ø en bas et Ø en haut), et exporte le .pts. Plusieurs rangements sont
-essayés, le meilleur est gardé. Retraits : secteur, nervures, clic sur une
+essayés, le meilleur est gardé. Mode « Profils libres » : chaque paroi
+est décrite par des formes (cylindre, cône, zone plate, arc), comme sur la
+page principale, ou reprise de la page principale ; on choisit par où
+arrivent les billes, et une poche derrière un passage plus étroit qu'une
+bille reste vide. Retraits : secteur, nervures, clic sur une
 bille dans la vue 3D. Le placement est gardé en mémoire : un retrait est
 instantané.
 
