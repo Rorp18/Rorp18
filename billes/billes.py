@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 # =====================================================================
-#  billes.py v3.6 - Billes sur un profil de revolution compose :
+#  billes.py v3.7 - Billes sur un profil de revolution compose :
 #  cylindres, arcs (rayon de courbure), zones plates, cones enchaines.
 #  Placement manuel ou optimise (maximum de billes), export .pts Creo.
 #  100 % bibliotheque standard Python 3.6+ : aucune dependance.
@@ -15,7 +15,7 @@
 # =====================================================================
 
 # ==== SECTION 1/5 : PROFIL ET REGLES DE SUPPRESSION ==================
-import bisect, json, math, os, re, socket, sys, threading, time
+import ast, bisect, json, math, os, re, socket, sys, threading, time
 import urllib.request, webbrowser
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from socketserver import ThreadingMixIn
@@ -24,7 +24,7 @@ ICI = os.path.dirname(os.path.abspath(__file__))
 DOSSIER = os.path.join(ICI, 'export_billes')       # fichiers exportes
 GUIDE = os.path.join(ICI, 'ASSISTANT_IA.md')       # manuel perso (option)
 E = 1e-6                                 # tolerance numerique
-VERSION = '3.6'                          # doit valoir celle de la page
+VERSION = '3.7'                          # doit valoir celle de la page
 MAXB = 150000                            # plafond de billes calculees
 ETAT = {'n': 0}                          # numero du dernier calcul demande
 
@@ -44,10 +44,38 @@ def veille(P):
 
 
 def num(x):
+    """Nombre saisi : 17.5, 17,5 ou un petit calcul (35/2, (80-6)/2...)."""
     try:
         return float(x)
     except (TypeError, ValueError):
+        pass
+    try:
+        return float(calcule(str(x).replace(',', '.')))
+    except Exception:
         return 0.0
+
+
+OPS = {ast.Add: lambda a, b: a + b, ast.Sub: lambda a, b: a - b,
+       ast.Mult: lambda a, b: a * b, ast.Div: lambda a, b: a / b}
+
+
+def calcule(txt):
+    """Calcul simple et sur : nombres, + - * / ( ) et pi, rien d'autre."""
+    def ev(n):
+        if isinstance(n, ast.BinOp) and type(n.op) in OPS:
+            return OPS[type(n.op)](ev(n.left), ev(n.right))
+        if isinstance(n, ast.UnaryOp) and isinstance(n.op, (ast.USub,
+                                                            ast.UAdd)):
+            return -ev(n.operand) if isinstance(n.op, ast.USub) \
+                else ev(n.operand)
+        if isinstance(n, ast.Name) and n.id.lower() == 'pi':
+            return math.pi
+        if type(n).__name__ in ('Num', 'Constant'):
+            v = n.value if hasattr(n, 'value') else n.n
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                return v
+        raise ValueError('calcul non compris')
+    return ev(ast.parse(txt.strip(), mode='eval').body)
 
 
 def point(c, u):
@@ -548,12 +576,20 @@ def calcul(P):
                           + [k])
     pts = [b[7:10] for b in billes if b[6] in (0, 3)]
     n, dmin = contacts(pts, d)
+    rr = [b[5] for b in billes if b[6] in (0, 3)]
+    if rr:                                    # pour verifier dans Creo
+        info += ('\n' if info else '') + ('Rayon des centres : %s mm '
+            '(\u00d8 %s), distance axe \u2192 centre des billes' % ((
+                '%.4g' % rr[0], '%.4g' % (2 * rr[0])) if max(rr) - min(rr)
+                < 1e-4 else ('%.4g \u00e0 %.4g' % (min(rr), max(rr)),
+                             '%.4g \u00e0 %.4g' % (2 * min(rr), 2 * max(rr)))))
     if nerv:
         info += ('\n' if info else '') + '%d nervure(s) : %d billes ' \
             'enlev\u00e9es' % (sum(len(N[0]) for N in nerv), nn)
     if len(pts) > 30000:
         warn.append('plus de 30000 points : limite d\'import Creo')
     return {'billes': billes, 'err': err, 'warn': sorted(set(warn)),
+            'unite': 'in' if P.get('unite') == 'in' else 'mm',
             'nerv': [{'a': N[0], 'pts': [[round(v, 4) for v in p]
                                          for p in N[-1]]} for N in nerv],
             'info': info, 'chev': n,
@@ -736,9 +772,11 @@ def creo(P):
 
 
 def fichier_pts(res):
-    """Fichier .pts : 'X Y Z' par ligne, billes gardees uniquement.
-    Creo : Point > Offset Coordinate System > repere > Import."""
-    return ''.join('%.6f %.6f %.6f\n' % tuple(b[7:10])
+    """Fichier .pts : 'X Y Z' par ligne, billes gardees uniquement, en mm
+    ou en pouces (modele Creo en pouces). Creo : Point > Offset Coordinate
+    System > repere > Import."""
+    k = 25.4 if res.get('unite') == 'in' else 1.
+    return ''.join('%.6f %.6f %.6f\n' % tuple(v / k for v in b[7:10])
                    for b in res['billes'] if b[6] in (0, 3))
 
 
@@ -989,6 +1027,7 @@ Objet JSON avec seulement les clés à changer :
   rangées en quinconce (mode man)
 - `a0` angle de départ (°), `span` secteur couvert (°, 360 = tour complet)
 - `axe` : "Z", "X" ou "Y" (axe de révolution dans Creo) ; `nom` du fichier
+- `unite` : "mm" ou "in" (unité du modèle Creo, export converti)
 - `r0`, `z0` : rayon et hauteur du départ du profil (bas de la pièce)
 - `segs` : liste COMPLÈTE des formes du profil, de bas en haut. Chaque
   forme : `t` ("cyl", "arc", "plat", "cone"), `L` (longueur ; rayon pour un
@@ -1110,9 +1149,7 @@ textarea.texte{font:13.5px/1.45 var(--f);min-height:70px}
 .in input::placeholder{color:#9AA5B1}
 .in i{font-style:normal;color:var(--gris);padding-right:7px;
   font-size:12px;white-space:nowrap}
-input[type=number]{-moz-appearance:textfield;appearance:textfield}
-input::-webkit-outer-spin-button,input::-webkit-inner-spin-button{
-  -webkit-appearance:none;margin:0}
+input.faux{color:var(--rouge);font-weight:600}
 
 /* contrôle segmenté */
 .seg{display:flex;border:1px solid var(--trait);border-radius:3px;
@@ -1333,9 +1370,9 @@ main{display:grid;height:100vh;min-height:0;padding:10px;gap:10px;
       <div id="formes"></div>
       <div class="base">
         <span class="titre">Départ du profil (bas de la pièce)<button type="button" class="info" data-info="depart">i</button></span>
-        <label class="mini">Rayon<span class="in"><input type="number"
+        <label class="mini">Rayon<span class="in"><input type="text" inputmode="decimal" autocomplete="off"
           step="any" name="r0" value="50"><i>mm</i></span></label>
-        <label class="mini">Hauteur<span class="in"><input type="number"
+        <label class="mini">Hauteur<span class="in"><input type="text" inputmode="decimal" autocomplete="off"
           step="any" name="z0" value="0"><i>mm</i></span></label>
       </div>
     </div>
@@ -1355,10 +1392,10 @@ main{display:grid;height:100vh;min-height:0;padding:10px;gap:10px;
   <section class="volet" id="v-billes" role="tabpanel" aria-labelledby="o-billes"
     hidden>
     <h3>Billes</h3>
-    <div class="ligne"><span class="lib"><label for="p-d">Diamètre</label><button type="button" class="info" data-info="d">i</button></span><span class="in"><input id="p-d" type="number"
+    <div class="ligne"><span class="lib"><label for="p-d">Diamètre</label><button type="button" class="info" data-info="d">i</button></span><span class="in"><input id="p-d" type="text" inputmode="decimal" autocomplete="off"
       step="any" name="d" value="6"><i>mm</i></span></div>
     <div class="ligne"><span class="lib"><label for="p-p">Enfoncement en rainure</label><button type="button" class="info" data-info="p">i</button></span><span class="in"><input id="p-p"
-      type="number" step="any" name="p" value="0"><i>mm</i></span></div>
+      type="text" inputmode="decimal" autocomplete="off" step="any" name="p" value="0"><i>mm</i></span></div>
     <div class="ligne"><span class="lib">Côté<button type="button" class="info" data-info="side">i</button></span>
       <div class="seg" role="radiogroup" aria-label="Côté des billes">
         <label><input type="radio" name="side" value="ext" checked>
@@ -1376,18 +1413,18 @@ main{display:grid;height:100vh;min-height:0;padding:10px;gap:10px;
         <span>Optimisé (maximum)</span></label>
     </div>
     <div class="ligne seulopt"><span class="lib"><label for="p-jeu">Jeu mini entre billes</label><button type="button" class="info" data-info="jeu">i</button></span><span class="in"><input id="p-jeu"
-      type="number" step="any" min="0" name="jeu" value="0.2"><i>mm</i>
+      type="text" inputmode="decimal" autocomplete="off" step="any" min="0" name="jeu" value="0.2"><i>mm</i>
       </span></div>
     <div class="ligne seulopt"><span class="lib"><label for="p-marge">Marge aux extrémités</label><button type="button" class="info" data-info="marge">i</button></span><span class="in"><input id="p-marge"
-      type="number" step="any" min="0" name="marge" value="0"><i>mm</i>
+      type="text" inputmode="decimal" autocomplete="off" step="any" min="0" name="marge" value="0"><i>mm</i>
       </span></div>
     <div class="ligne sansopt"><span class="lib"><label for="p-pt">Pas entre billes (auto)</label><button type="button" class="info" data-info="pt">i</button></span><span class="in"><input id="p-pt"
-      type="number" step="any" name="pt" value="8"><i>mm</i></span></div>
+      type="text" inputmode="decimal" autocomplete="off" step="any" name="pt" value="8"><i>mm</i></span></div>
     <div class="ligne sansopt"><span class="lib"><label for="p-q">Rangées en quinconce</label><button type="button" class="info" data-info="q">i</button></span><input id="p-q" type="checkbox"
       class="inter" name="q"></div>
-    <div class="ligne"><span class="lib"><label for="p-a0">Angle de départ</label><button type="button" class="info" data-info="a0">i</button></span><span class="in"><input id="p-a0" type="number"
+    <div class="ligne"><span class="lib"><label for="p-a0">Angle de départ</label><button type="button" class="info" data-info="a0">i</button></span><span class="in"><input id="p-a0" type="text" inputmode="decimal" autocomplete="off"
       step="any" name="a0" value="0"><i>°</i></span></div>
-    <div class="ligne"><span class="lib"><label for="p-span">Secteur couvert</label><button type="button" class="info" data-info="span">i</button></span><span class="in"><input id="p-span" type="number"
+    <div class="ligne"><span class="lib"><label for="p-span">Secteur couvert</label><button type="button" class="info" data-info="span">i</button></span><span class="in"><input id="p-span" type="text" inputmode="decimal" autocomplete="off"
       step="any" name="span" value="360"><i>°</i></span></div>
     <p class="aide seulopt">L'optimiseur couvre tout le profil d'un seul
       tenant et choisit lui-même les rangées, sans chevauchement ni bille
@@ -1400,6 +1437,14 @@ main{display:grid;height:100vh;min-height:0;padding:10px;gap:10px;
           <span>Z</span></label>
         <label><input type="radio" name="axe" value="X"><span>X</span></label>
         <label><input type="radio" name="axe" value="Y"><span>Y</span></label>
+      </div>
+    </div>
+    <div class="ligne"><span class="lib">Unité du modèle Creo<button type="button" class="info" data-info="unite">i</button></span>
+      <div class="seg" role="radiogroup" aria-label="Unité du modèle Creo">
+        <label><input type="radio" name="unite" value="mm" checked>
+          <span>mm</span></label>
+        <label><input type="radio" name="unite" value="in">
+          <span>pouce</span></label>
       </div>
     </div>
     <div class="ligne"><span class="lib"><label for="p-nom">Nom du fichier</label><button type="button" class="info" data-info="nom">i</button></span><span class="in"><input id="p-nom" name="nom"
@@ -1435,14 +1480,14 @@ main{display:grid;height:100vh;min-height:0;padding:10px;gap:10px;
     <h3>Billes qui se touchent<button type="button" class="info" data-info="calc">i</button></h3>
     <div id="calc">
       <label class="ligne">Diamètre des billes<span class="in"><input
-        type="number" step="any" id="c-d" value="6"><i>mm</i></span></label>
+        type="text" inputmode="decimal" autocomplete="off" step="any" id="c-d" value="6"><i>mm</i></span></label>
       <div class="ligne"><span class="lib"><label for="c-R">Rayon des centres</label><button type="button" class="info" data-info="c_R">i</button></span><span class="in"><input
-        type="number" step="any" id="c-R" value="53"><i>mm</i></span></div>
+        type="text" inputmode="decimal" autocomplete="off" step="any" id="c-R" value="53"><i>mm</i></span></div>
       <label class="ligne">Jeu entre billes<span class="in"><input
-        type="number" step="any" min="0" id="c-j" value="0"><i>mm</i></span>
+        type="text" inputmode="decimal" autocomplete="off" step="any" min="0" id="c-j" value="0"><i>mm</i></span>
         </label>
       <div class="ligne"><span class="lib"><label for="c-N">Billes par rangée</label><button type="button" class="info" data-info="c_N">i</button></span><span class="in"><input
-        type="number" step="1" min="0" id="c-N" placeholder="maxi"></span>
+        type="text" inputmode="decimal" autocomplete="off" step="1" min="0" id="c-N" placeholder="maxi"></span>
         </div>
     </div>
     <p class="aide"><button type="button" class="lien" id="c-piece">
@@ -1664,7 +1709,9 @@ la précédente. Les billes sont posées sur ce profil, côté extérieur ou cô
 alésage. La couleur de chaque forme se retrouve dans les trois vues.`],
   depart: ['Départ du profil', `Point où commence la forme F1 : son rayon
 (distance à l'axe) et sa hauteur. Le profil monte à partir de ce point.\n\n
-Exemple : un cylindre de Ø100 qui commence à z = 0 → rayon 50, hauteur 0.`],
+Exemple : un cylindre de Ø100 qui commence à z = 0 → rayon 50, hauteur 0.
+Attention : Creo donne souvent un DIAMÈTRE. Taper « 100/2 » : le calcul
+est fait tout seul (marche dans tous les champs : 35/2, (80-6)/2, 17,5).`],
   f_L: ['Longueur ou rayon', `Cylindre : longueur le long de l'axe ; positive
 pour monter, négative pour descendre.\n\nZone plate : longueur radiale ;
 positive vers l'extérieur, négative vers l'axe.\n\nCône : longueur le long
@@ -1748,6 +1795,13 @@ System > choisir le repère > Import du fichier. Creo accepte environ
   axe: ['Axe de la pièce', `Axe du repère Creo qui correspond à l'axe de
 révolution de la pièce. Les coordonnées sont permutées pour que la pièce
 soit bien orientée à l'import.`],
+  unite: ['Unité du modèle Creo', `Creo lit les nombres du fichier .pts dans
+l'unité de la pièce. Si la pièce Creo est en pouces (gabarit « inlbs »),
+des valeurs en mm donnent des billes 25,4 fois trop loin : choisir alors
+« pouce », les coordonnées sont converties à l'export.\n\nPour vérifier :
+dans Creo, mesurer la distance entre un point importé et l'axe. Elle doit
+valoir le « rayon des centres » affiché en haut de la page (rayon de la
+surface + rayon de la bille − enfoncement).`],
   nom: ['Nom du fichier', `Nom du fichier .pts écrit dans le dossier
 export_billes, à côté de billes.py. Les caractères spéciaux sont remplacés
 par « _ ».`],
@@ -1893,7 +1947,7 @@ function mini(T, i, k, lib, unite, vide = '', cl = '', info = '') {
   const id = 'm-' + (++uid);
   return `<div class="mini${cl}"><span class="lib"><label for="${id}">${
     esc(lib)}</label>${info ? bi(info) : ''}</span><span class="in"><input
-    id="${id}" type="number" step="any" data-k="${k}" value="${esc(val)
+    id="${id}" type="text" inputmode="decimal" autocomplete="off" step="any" data-k="${k}" value="${esc(val)
     }" placeholder="${esc(vide)}">${unite ? `<i>${unite}</i>` : ''}</span></div>`;
 }
 function options(g) {
@@ -1952,7 +2006,7 @@ $('#formes').addEventListener('input', e => {
   if (!f || !k) return;
   const g = SG[+f.dataset.i];
   if (!g) return;
-  g[k] = e.target.value;
+  g[k] = e.target.matches(CHAMP) ? valeur(e.target.value) : e.target.value;
   if (k === 't') {
     if (g.t === 'arc' && !+g.a) g.a = 90;
     if (g.t === 'cone' && !+g.a) g.a = 30;
@@ -2008,13 +2062,13 @@ function crChamps() {
     </select></span></div>` : '';
   $('#cr-champs').innerHTML = CREO[t].map(([k, l, u, ph]) => `<div
     class="mini"><span class="lib"><label for="cr-${k}">${l}</label></span>
-    <span class="in"><input type="number" step="any" id="cr-${k}" data-c="${
+    <span class="in"><input type="text" inputmode="decimal" autocomplete="off" step="any" id="cr-${k}" data-c="${
     k}" placeholder="${ph || ''}"><i>${u}</i></span></div>`).join('') + sens;
   crApercu();
 }
 function crMesure() {
   const m = {t: crType()};
-  for (const e of $$('#cr-champs [data-c]')) m[e.dataset.c] = e.value;
+  for (const e of $$('#cr-champs [data-c]')) m[e.dataset.c] = valeur(e.value);
   return m;
 }
 let crN = 0;
@@ -2086,7 +2140,7 @@ $('#nervs').addEventListener('input', e => {
   if (!f || !k) return;
   const g = NV[+f.dataset.i];
   if (!g) return;
-  g[k] = e.target.value;
+  g[k] = valeur(e.target.value);
   if (k === 'n') {
     const t = f.querySelector('.nerv-titre');
     if (t) t.textContent = +e.target.value > 1 ? e.target.value + ' nervures' : 'Nervure';
@@ -2122,12 +2176,77 @@ $('#syntaxe').addEventListener('click', e => {
   badge(); planifie();
 });
 
+/* ---------- calcul dans les champs : 35/2, 17,5, (80-6)/2, pi*10 ---------- */
+function calcTexte(v) {         // texte du champ -> nombre en texte, ou null
+  const s = String(v == null ? '' : v).trim().toLowerCase()
+    .replace(/,/g, '.').replace(/π/g, 'pi').replace(/[×x]/g, '*')
+    .replace(/÷/g, '/').replace(/\s+/g, '');
+  if (!s) return '';
+  let i = 0;
+  const nombre = () => {
+    if (s.startsWith('pi', i)) { i += 2; return Math.PI; }
+    const m = /^(\d+\.?\d*|\.\d+)(e[-+]?\d+)?/.exec(s.slice(i));
+    if (!m) throw 0;
+    i += m[0].length; return +m[0];
+  };
+  const facteur = () => {
+    if (s[i] === '-') { i++; return -facteur(); }
+    if (s[i] === '+') { i++; return facteur(); }
+    if (s[i] === '(') {
+      i++; const v = somme(); if (s[i++] !== ')') throw 0; return v;
+    }
+    return nombre();
+  };
+  const produit = () => {
+    let v = facteur();
+    while (s[i] === '*' || s[i] === '/') v = s[i++] === '*' ? v * facteur()
+      : v / facteur();
+    return v;
+  };
+  const somme = () => {
+    let v = produit();
+    while (s[i] === '+' || s[i] === '-') v = s[i++] === '+' ? v + produit()
+      : v - produit();
+    return v;
+  };
+  try {
+    const r = somme();
+    return i === s.length && Number.isFinite(r) ? String(+r.toFixed(6))
+      : null;
+  } catch (e) { return null; }
+}
+function valeur(v) {            // valeur a utiliser (calculee si possible)
+  const r = calcTexte(v);
+  return r === null ? v : r;
+}
+function calculeChamp(e) {      // remplace « 35/2 » par « 17.5 » dans le champ
+  const r = calcTexte(e.value);
+  e.classList.toggle('faux', r === null);
+  e.title = r === null ? 'Calcul non compris : nombres, + - * / ( ) et pi'
+    : '';
+  if (r !== null && r !== e.value.trim()) {
+    e.value = r; e.dispatchEvent(new Event('input', {bubbles: true}));
+  }
+}
+const CHAMP = 'input[inputmode=decimal]';
+document.addEventListener('change', e => {
+  if (e.target.matches(CHAMP)) calculeChamp(e.target);
+}, true);
+document.addEventListener('keydown', e => {
+  if (e.key === 'Enter' && e.target.matches(CHAMP)) calculeChamp(e.target);
+}, true);
+document.addEventListener('input', e => {
+  if (e.target.matches(CHAMP) && calcTexte(e.target.value) !== null)
+    e.target.classList.remove('faux');
+}, true);
+
 /* ---------- échanges avec Python ---------- */
 function params() {
   const o = {man: [...man], segs: SG, nerv: NV, regles: $('#regles').value};
   for (const e of $$('aside [name]')) {
     if (e.type === 'radio') { if (e.checked) o[e.name] = e.value; }
-    else o[e.name] = e.type === 'checkbox' ? e.checked : e.value;
+    else o[e.name] = e.type === 'checkbox' ? e.checked
+      : e.matches(CHAMP) ? valeur(e.value) : e.value;
   }
   return o;
 }
@@ -2547,7 +2666,8 @@ $('#export').onclick = async () => {
   const r = await post('/export');
   document.body.classList.remove('calcul');
   if (r.billes && !r.abandon) { effaceErreur(); affiche(r); }
-  toast(r.fichier ? 'Fichier exporté : ' + r.fichier
+  toast(r.fichier ? 'Fichier exporté' + (r.unite === 'in' ? ' en pouces'
+    : ' en mm') + ' : ' + r.fichier
     : 'Rien à exporter : aucune bille gardée.');
 };
 $('#annul').onclick = () => { man.clear(); calc(); };
@@ -2567,7 +2687,7 @@ $('aside').addEventListener('input', e => {
 /* ---------- calculateur de contact (calcul fait par Python) ---------- */
 async function contact() {
   if (location.protocol === 'file:') return;
-  const v = k => $('#c-' + k).value;
+  const v = k => valeur($('#c-' + k).value);
   let r;
   try {
     const resp = await fetch('/contact', {
@@ -2694,7 +2814,7 @@ $('#ia-copier').onclick = async () => {
 /* réponse de l'assistant : blocs ```regles et ```json */
 const NOMS = {d: 'diamètre', p: 'enfoncement', side: 'côté', mode: 'mode',
   jeu: 'jeu mini', marge: 'marge', pt: 'pas entre billes', q: 'quinconce',
-  a0: 'angle de départ', span: 'secteur', axe: 'axe Creo',
+  a0: 'angle de départ', span: 'secteur', axe: 'axe Creo', unite: 'unité Creo',
   nom: 'nom du fichier', r0: 'rayon de départ', z0: 'hauteur de départ'};
 function appliquer(txt) {
   const blocs = [...txt.matchAll(/```([^\n`]*)\n([\s\S]*?)```/g)];
@@ -2756,7 +2876,7 @@ $('#ia-appliquer').onclick = () => {
 };
 
 /* la page parle-t-elle à la bonne version de billes.py ? */
-const VERSION = '3.6';
+const VERSION = '3.7';
 if (location.protocol !== 'file:') Promise.race([
   fetch('/ping').then(r => r.text()),
   new Promise(ok => setTimeout(() => ok('MUET'), 5000))])
