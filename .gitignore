@@ -5,3 +5,4 @@ enregistrements/
 .venv/
 export_billes/
 billes_lisible.py
+script_lisible.py

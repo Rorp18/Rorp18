@@ -10,6 +10,9 @@ Seul Python 3.5 ou plus récent est nécessaire (aucune installation).
   `python script.py --source` rewrites the readable code (`billes_lisible.py`).
 - **billes.py**: the same program in readable form (web page and AI
   mini manual included at the end of the file, section 5).
+- **decoder.py** : pour LIRE le code avant de lancer quoi que ce soit.
+  `python decoder.py script.py` écrit `script_lisible.py`, sans rien lancer.
+  Lui aussi sans indentation (copier-coller possible).
 - **fabriquer_copier_coller.py**: regenerates `billes_copier_coller.py` after
   a change to `billes.py`.
 

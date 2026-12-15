@@ -23,7 +23,8 @@ TETE = '''# ====================================================================
 # dans un fichier .py (Bloc-notes : enregistrer sous "script.py", type
 # "Tous les fichiers"), puis de le lancer (double-clic ou python script.py).
 # Si la copie est abimee, un message le dit clairement au lancement.
-# Pour obtenir le code lisible : python script.py --source
+# Pour LIRE le code AVANT de lancer quoi que ce soit : decoder.py
+# (python decoder.py script.py -> script_lisible.py, rien n'est lance).
 # =====================================================================
 import base64, hashlib, os, re, sys, zlib
 EMPREINTE = '%s'

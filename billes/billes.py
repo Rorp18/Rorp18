@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 # =====================================================================
-#  billes.py v3.5 - Billes sur un profil de revolution compose :
+#  billes.py v3.6 - Billes sur un profil de revolution compose :
 #  cylindres, arcs (rayon de courbure), zones plates, cones enchaines.
 #  Placement manuel ou optimise (maximum de billes), export .pts Creo.
 #  100 % bibliotheque standard Python 3.6+ : aucune dependance.
@@ -24,7 +24,7 @@ ICI = os.path.dirname(os.path.abspath(__file__))
 DOSSIER = os.path.join(ICI, 'export_billes')       # fichiers exportes
 GUIDE = os.path.join(ICI, 'ASSISTANT_IA.md')       # manuel perso (option)
 E = 1e-6                                 # tolerance numerique
-VERSION = '3.5'                          # doit valoir celle de la page
+VERSION = '3.6'                          # doit valoir celle de la page
 MAXB = 150000                            # plafond de billes calculees
 ETAT = {'n': 0}                          # numero du dernier calcul demande
 
@@ -376,32 +376,76 @@ def optimiser(tron, e, g, a0, span, marge, chk, P, essais=5):
 
 
 # ==== SECTION 3/5 : CALCUL DES BILLES ET FICHIER .PTS ================
-def nervures(P):
-    """Nervures : bandes verticales d'epaisseur t, repetees n fois sur le
-    tour a partir de l'angle a, entre z1 et z2 (vide = toute la piece),
-    avec un jeu j autour. Renvoie [(angle, demi-epaisseur, z1, z2, j)]."""
+def lim(g, k, defaut):
+    """Valeur du champ k, ou defaut si le champ est vide."""
+    v = g.get(k)
+    return num(v) if v is not None and str(v).strip() else defaut
+
+
+def nervures(P, rangs, d):
+    """Nervures : bandes de matiere repetees n fois sur le tour a partir de
+    l'angle a, limitees en hauteur (z1..z2) et en rayon (r1..r2), vide =
+    sans limite, avec un jeu j autour. L'epaisseur passe de t (debut, cote
+    bas du profil) a t2 (fin, cote haut) le long du profil.
+    Renvoie [(angles, j, z1, z2, r1, r2, s1, s2, t1, t2, trace)] ; trace =
+    [(s, r, z, demi-epaisseur)] le long des rangees (sert au dessin)."""
+    R = sorted((s, rc, zc) for rc, zc, s, k, ang in rangs)
     out = []
     for g in P.get('nerv') or []:
-        t, n = num(g.get('t')), int(num(g.get('n')))
-        if t <= 0 or n <= 0:
+        t1, n = num(g.get('t')), int(num(g.get('n')))
+        t2 = lim(g, 't2', t1)
+        if min(t1, t2) < 0 or max(t1, t2) <= 0 or n <= 0 or not R:
             continue
-        z1 = num(g['z1']) if str(g.get('z1', '')).strip() else -1e18
-        z2 = num(g['z2']) if str(g.get('z2', '')).strip() else 1e18
-        for q in range(n):
-            out.append((num(g.get('a')) + 360 * q / n, t / 2, min(z1, z2),
-                        max(z1, z2), max(num(g.get('j')), 0)))
+        z1, z2 = sorted((lim(g, 'z1', -1e18), lim(g, 'z2', 1e18)))
+        r1, r2 = sorted((lim(g, 'r1', 0.), lim(g, 'r2', 1e18)))
+
+        def dedans(r, z):
+            return z1 - E <= z <= z2 + E and r1 - E <= r <= r2 + E
+        tr = []
+        for i, (s, r, z) in enumerate(R):
+            if i:                             # entree / sortie de la zone
+                s0, r0, z0 = R[i - 1]
+                for f in sorted((L - v0) / (v1 - v0) for v0, v1, L in (
+                        (z0, z, z1), (z0, z, z2), (r0, r, r1), (r0, r, r2))
+                        if (v0 - L) * (v1 - L) < 0):
+                    p = (s0 + f * (s - s0), r0 + f * (r - r0),
+                         z0 + f * (z - z0))
+                    if dedans(p[1], p[2]):
+                        tr.append(p)
+            if dedans(r, z):
+                tr.append((s, r, z))
+        ep = (tr[0][0], tr[-1][0]) if tr else (0., 0.)
+        if tr and dedans(R[0][1], R[0][2]):   # bout de piece : + d/2
+            tr.insert(0, (tr[0][0] - d / 2,) + tr[0][1:])
+        if tr and dedans(R[-1][1], R[-1][2]):
+            tr.append((tr[-1][0] + d / 2,) + tr[-1][1:])
+        ep += (t1, t2)
+        out.append(([(num(g.get('a')) + 360. * q / n) % 360 for q in range(n)],
+                    max(num(g.get('j')), 0), z1, z2, r1, r2) + ep +
+                   ([(p[0], p[1], p[2], epaisseur(p[0], *ep) / 2)
+                     for p in tr],))
     return out
 
 
-def sur_nervure(rc, t, zc, d, nerv):
-    """La bille (rayon des centres rc, angle t, hauteur zc) touche-t-elle
-    une nervure ? Distance du centre au pave de la nervure < d/2 + jeu."""
-    for a, h, z1, z2, j in nerv:
-        da = math.radians((t - a + 180) % 360 - 180)
-        lat = rc * abs(math.sin(da)) if math.cos(da) > 0 else rc
-        dx, dz = max(0., lat - h), max(0., z1 - zc, zc - z2)
-        if dx * dx + dz * dz < (d / 2 + j) ** 2 - E:
-            return True
+def epaisseur(s, s1, s2, t1, t2):
+    """Epaisseur de la nervure a l'abscisse s du profil (debut -> fin)."""
+    f = 0. if s2 - s1 < E else min(1., max(0., (s - s1) / (s2 - s1)))
+    return t1 + f * (t2 - t1)
+
+
+def sur_nervure(rc, t, zc, s, d, nerv):
+    """La bille (rayon des centres rc, angle t, hauteur zc, abscisse s)
+    touche-t-elle une nervure ? Distance 3D du centre au pave de la
+    nervure (dans son plan : u le long du rayon, w de cote) < d/2 + jeu."""
+    for angles, j, z1, z2, r1, r2, s1, s2, t1, t2, tr in nerv:
+        h = epaisseur(s, s1, s2, t1, t2) / 2
+        dz = max(0., z1 - zc, zc - z2)
+        for a in angles:
+            da = math.radians(t - a)
+            u, w = rc * math.cos(da), abs(rc * math.sin(da))
+            du, dw = max(0., r1 - u, u - r2), max(0., w - h)
+            if du * du + dw * dw + dz * dz < (d / 2 + j) ** 2 - E:
+                return True
     return False
 
 
@@ -468,7 +512,8 @@ def calcul(P):
                     continue                  # deja posee (jonction)
                 der = (rc, zc)
                 if rc <= E:
-                    warn.append('forme %d : rayon <= 0 ignore' % c['k'])
+                    warn.append('forme %d : rang\u00e9e sur l\'axe '
+                                'ignor\u00e9e' % c['k'])
                     continue
                 m = int(num(G.get('n')))
                 if m <= 0:                    # nb de billes auto
@@ -482,7 +527,8 @@ def calcul(P):
                 t0 = a0 + (da / 2 if P.get('q') and len(rangs) % 2 else 0)
                 rangs.append((rc, zc, c['s'] + u, c['k'],
                               [(t0 + j * da) % 360 for j in range(m)]))
-    man, billes, nerv, nn = set(P.get('man', [])), [], nervures(P), 0
+    man, billes, nerv, nn = set(P.get('man', [])), [], nervures(P, rangs,
+                                                                d), 0
     if sum(len(R[4]) for R in rangs) > MAXB:
         raise Trop()
     proj_axe = AXES.get(P.get('axe'), AXES['Z'])
@@ -493,7 +539,7 @@ def calcul(P):
             st = int(any(touche(rg, v) for rg in regles))
             if '%d:%d' % (i, j) in man:
                 st = 3 if st else 2
-            if nerv and sur_nervure(rc, t, zc, d, nerv):
+            if nerv and sur_nervure(rc, t, zc, s, d, nerv):
                 st, nn = 4, nn + 1            # sous une nervure
             a = math.radians(t)
             xyz = proj_axe(rc * math.cos(a), rc * math.sin(a), zc)
@@ -504,10 +550,12 @@ def calcul(P):
     n, dmin = contacts(pts, d)
     if nerv:
         info += ('\n' if info else '') + '%d nervure(s) : %d billes ' \
-            'enlev\u00e9es' % (len(nerv), nn)
+            'enlev\u00e9es' % (sum(len(N[0]) for N in nerv), nn)
     if len(pts) > 30000:
         warn.append('plus de 30000 points : limite d\'import Creo')
     return {'billes': billes, 'err': err, 'warn': sorted(set(warn)),
+            'nerv': [{'a': N[0], 'pts': [[round(v, 4) for v in p]
+                                         for p in N[-1]]} for N in nerv],
             'info': info, 'chev': n,
             'jeu': None if dmin is None else round(dmin - d, 4),
             'prof': trace(tron), 'bornes': [[round(c['r'], 4),
@@ -551,6 +599,140 @@ def contact(P):
                     % N, None, ''])
     return {'res': [[t, None if v is None else round(v, 4), u]
                     for t, v, u in res]}
+
+
+def creo(P):
+    """Ajout rapide : transforme une mesure de surface Creo en forme du
+    profil, ajoutee en haut a partir de la fin actuelle du profil.
+      cyl  : diametre D + longueur L ou aire A (L = A / (pi D))
+      cone : diametres D1, D2 (ordre libre) + hauteur H ou aire A
+      plan : diametres Di (interieur), De (exterieur)
+      sph  : rayon R, aire A de la zone, centre X Y Z
+    Renvoie la forme, le nouveau rayon de depart si le profil etait vide,
+    un resume et des avertissements."""
+    m, warn = P.get('creo') or {}, []
+    t = m.get('t')
+
+    def v(k):
+        return num(m.get(k))
+
+    def donne(k):
+        return str(m.get(k, '')).strip() != ''
+    tron = construire(P.get('segs') or [], num(P.get('r0')), num(P.get('z0')))
+    vide, r0 = not tron, None
+    r, z = (num(P.get('r0')), num(P.get('z0'))) if vide else \
+        point(tron[-1], tron[-1]['l'])[:2]
+    sens = -1 if m.get('sens') == 'bas' else 1
+    depuis = 'Fin actuelle du profil : \u00d8%.4g, z = %.4g' % (2 * r, z) \
+        if not vide else 'Profil vide : cette surface sera la premi\u00e8re.'
+
+    def verifie(R):                         # la surface part-elle d'ici ?
+        if not vide and abs(R - r) > 0.01:
+            warn.append('Attention : le profil finit au \u00d8 %.4g, cette '
+                        'surface commence au \u00d8 %.4g. Il manque '
+                        'peut-\u00eatre une surface entre les deux.'
+                        % (2 * r, 2 * R))
+
+    def erreur(txt):
+        return {'err': txt, 'depuis': depuis}
+    if t == 'cyl':
+        D = v('D')
+        if D <= 0:
+            return erreur('Indique le diam\u00e8tre.')
+        if donne('L'):
+            L = abs(v('L'))
+        elif donne('A'):
+            L = v('A') / (math.pi * D)
+        else:
+            return erreur('Indique la longueur ou l\'aire.')
+        if vide:
+            r0 = D / 2
+        verifie(D / 2)
+        seg = dict(t='cyl', L=sens * L, a=0)
+        txt = 'Cylindre \u00d8%.4g, longueur %.4g mm' % (D, L)
+    elif t == 'cone':
+        R1, R2 = v('D1') / 2, v('D2') / 2
+        if R1 <= 0 and R2 <= 0:
+            return erreur('Indique les deux diam\u00e8tres.')
+        if not vide and abs(R2 - r) < abs(R1 - r):
+            R1, R2 = R2, R1                 # on part du diametre le + proche
+        if vide:
+            r0 = R1
+        verifie(R1)
+        dr = R2 - (R1 if vide else r)
+        if donne('H'):
+            L = math.hypot(v('H'), dr)
+        elif donne('A'):
+            if R1 + R2 <= 0:
+                return erreur('Diam\u00e8tres nuls.')
+            L = v('A') / (math.pi * (R1 + R2))
+        else:
+            return erreur('Indique la hauteur ou l\'aire.')
+        if L < abs(dr) - 1e-6 or L <= 0:
+            return erreur('Aire ou hauteur trop petite pour ces deux '
+                          'diam\u00e8tres : v\u00e9rifie les valeurs.')
+        a = math.degrees(math.asin(max(-1., min(1., dr / L))))
+        seg = dict(t='cone', L=sens * L, a=sens * a)
+        txt = 'C\u00f4ne \u00d8%.4g \u2192 \u00d8%.4g, longueur %.4g mm, ' \
+            'angle %.3g\u00b0' % (2 * R1, 2 * R2, L, a)
+    elif t == 'plan':
+        Ri, Re = sorted((v('Di') / 2, v('De') / 2))
+        if Re <= 0:
+            return erreur('Indique le diam\u00e8tre ext\u00e9rieur.')
+        if vide:                             # disque du bas : de l'axe vers
+            r0, dep, fin = Ri, Ri, Re        # l'exterieur
+        else:
+            dep, fin = (Re, Ri) if abs(r - Re) <= abs(r - Ri) else (Ri, Re)
+            verifie(dep)
+        seg = dict(t='plat', L=fin - (dep if vide else r), a=0)
+        txt = 'Zone plate \u00d8%.4g \u2192 \u00d8%.4g' % (2 * dep, 2 * fin)
+    elif t == 'sph':
+        R, A = v('R'), v('A')
+        if R <= 0 or A <= 0:
+            return erreur('Indique le rayon sph\u00e9rique et l\'aire.')
+        axe = {'Z': 'Z', 'X': 'X', 'Y': 'Y'}.get(P.get('axe'), 'Z')
+        cz = v(axe)
+        cr = math.hypot(*[v(k) for k in 'XYZ' if k != axe])
+        if cr > 0.01:
+            warn.append('Le centre est \u00e0 %.4g mm de l\'axe %s : ce '
+                        'n\'est pas une sph\u00e8re centr\u00e9e sur l\'axe '
+                        '(v\u00e9rifie l\'axe choisi dans l\'onglet Billes).'
+                        % (cr, axe))
+        h = A / (2 * math.pi * R)            # hauteur de la zone spherique
+        if vide:
+            if abs(z - cz) > R:
+                return erreur('Profil vide : mets la hauteur de d\u00e9part '
+                              'sur la sph\u00e8re.')
+            r0 = r = math.sqrt(R * R - (z - cz) ** 2)
+        elif abs(math.hypot(r, z - cz) - R) > 0.01:
+            warn.append('Attention : la fin du profil est \u00e0 %.3g mm de '
+                        'cette sph\u00e8re (centre ou surface pr\u00e9c\u00e9'
+                        'dente \u00e0 v\u00e9rifier).'
+                        % abs(math.hypot(r, z - cz) - R))
+        q = (z + sens * h - cz) / R
+        if abs(q) > 1 + 1e-9:
+            return erreur('Aire trop grande pour ce rayon \u00e0 partir de '
+                          'la fin du profil (zone de %.4g mm de haut).' % h)
+        t0 = math.atan2(z - cz, r)
+        dt = math.asin(max(-1., min(1., q))) - t0
+        if abs(dt) < 1e-9:
+            return erreur('Zone sph\u00e9rique nulle.')
+        p0 = t0 + math.copysign(math.pi / 2, dt)   # tangente au depart
+        seg = dict(t='arc', L=R, a=round(math.degrees(dt), 6),
+                   inc=round(90 - math.degrees(p0), 6))
+        txt = 'Sph\u00e8re R%.4g, zone de %.4g mm de haut, arc de %.4g\u00b0' \
+            % (R, h, math.degrees(dt))
+    else:
+        return erreur('Type de surface inconnu.')
+    for k in ('L', 'a'):
+        seg[k] = round(seg[k], 6)
+    segs = list(P.get('segs') or []) + [seg]
+    T = construire(segs, num(P.get('r0')) if r0 is None else r0,
+                   num(P.get('z0')))
+    rf, zf, _ = point(T[-1], T[-1]['l'])
+    return {'seg': seg, 'r0': None if r0 is None else round(r0, 6),
+            'txt': txt + ' \u2192 fin au \u00d8%.4g, z = %.4g' % (2 * rf, zf),
+            'depuis': depuis, 'warn': warn}
 
 
 def fichier_pts(res):
@@ -646,8 +828,9 @@ class Page(BaseHTTPRequestHandler):
         n = int(self.headers.get('Content-Length') or 0)
         brut = self.rfile.read(n).decode('utf-8', 'replace') if n else ''
         P = json.loads(brut or '{}')
-        if chemin == '/contact':
-            self.envoi(json.dumps(contact(P)))
+        if chemin in ('/contact', '/creo'):
+            self.envoi(json.dumps((contact if chemin == '/contact'
+                                   else creo)(P)))
             return
         if chemin == '/stop':
             self.envoi('{}')
@@ -816,9 +999,10 @@ Objet JSON avec seulement les clés à changer :
   `n` (billes par rangée, vide = auto).
   Cylindre : L > 0 monte, L < 0 descend. Zone plate : L > 0 vers
   l'extérieur, L < 0 vers l'axe.
-- `nerv` : liste COMPLÈTE des nervures : `t` épaisseur (mm), `n` nombre
-  sur le tour, `a` angle de la 1re, `j` jeu (mm), `z1` `z2` hauteurs
-  (vide = toute la pièce).
+- `nerv` : liste COMPLÈTE des nervures : `t` épaisseur au début (côté
+  bas du profil, mm), `t2` épaisseur à la fin (vide = `t`), `n` nombre sur
+  le tour, `a` angle de la 1re, `j` jeu (mm), `z1` `z2` hauteurs et `r1`
+  `r2` rayons couverts (vide = sans limite).
 - `regles` (texte, remplace toutes les règles) ou `regles_ajout` (texte
   ajouté aux règles existantes) ; `man` liste des clics "rangée:bille".
 
@@ -998,6 +1182,12 @@ input::-webkit-outer-spin-button,input::-webkit-inner-spin-button{
   margin-bottom:6px;font-size:13.5px}
 .ajout:hover{border-color:var(--prusse);color:var(--prusse)}
 .vide-liste{padding:12px;color:var(--gris);font-size:13px;text-align:center}
+.creo{border:1px solid var(--trait);border-radius:4px;background:var(--blanc);
+  padding:8px 9px 9px;margin-bottom:6px}
+.creo .det{margin:6px 0 0;padding-top:0;border-top:0}
+.creo .seg span{padding:5px 4px}
+#cr-apercu{color:var(--encre)}
+.creo .err:empty,.creo .aide:empty{display:none}
 
 /* règles */
 textarea{width:100%;min-height:80px;resize:vertical;
@@ -1120,6 +1310,22 @@ main{display:grid;height:100vh;min-height:0;padding:10px;gap:10px;
 
   <!-- ===== Pièce : le profil se lit de bas en haut, comme la pièce ===== -->
   <section class="volet" id="v-piece" role="tabpanel" aria-labelledby="o-piece">
+    <h3>Ajout rapide depuis Creo<button type="button" class="info" data-info="creo">i</button></h3>
+    <div id="creo" class="creo">
+      <div class="seg large" role="radiogroup" aria-label="Type de surface">
+        <label><input type="radio" name="cr-t" value="cyl" checked><span>Cylindre</span></label>
+        <label><input type="radio" name="cr-t" value="cone"><span>Cône</span></label>
+        <label><input type="radio" name="cr-t" value="plan"><span>Plan</span></label>
+        <label><input type="radio" name="cr-t" value="sph"><span>Sphère</span></label>
+      </div>
+      <div class="det" id="cr-champs"></div>
+      <p class="aide" id="cr-depuis"></p>
+      <p class="aide" id="cr-apercu"></p>
+      <p class="err" id="cr-err"></p>
+      <div class="boutons"><button type="button" class="btn prim"
+        id="cr-ajout">Ajouter en haut (Entrée)</button></div>
+    </div>
+
     <h3>Profil de la pièce<button type="button" class="info" data-info="profil">i</button></h3>
     <button type="button" class="ajout" id="ajout">Ajouter une forme en haut
       de la pièce</button>
@@ -1440,6 +1646,16 @@ let HIT_CP = [], HIT_DEV = [], vue = {yaw: .6, pit: -.45, zoom: 1}, drag;
 
 /* ---------- explications « i » ---------- */
 const INFOS = {
+  creo: ['Ajout rapide depuis Creo', `Pour construire le profil en
+recopiant les mesures de Creo (Analyse > Mesure, sur chaque surface), de bas
+en haut. Choisir le type de surface, taper les valeurs, Entrée : la forme
+s'ajoute en haut du profil et les champs se vident pour la surface
+suivante.\n\nCylindre : diamètre + longueur ou aire.\nCône (y compris un
+« presque cylindre » en dépouille) : les deux diamètres, dans n'importe quel
+ordre, + hauteur ou aire.\nPlan (fond, épaulement, couronne) : diamètre
+intérieur et extérieur, 0 pour un disque plein.\nSphère : rayon sphérique,
+aire et centre X Y Z.\n\nL'outil part de la fin actuelle du profil et
+prévient si la surface n'y commence pas (surface oubliée entre les deux).`],
   profil: ['Profil de la pièce', `La pièce est une pièce de révolution :
 on décrit sa demi-coupe, du bas vers le haut, comme une suite de formes.
 La liste se lit comme la pièce : la forme du haut est en haut, F1 est tout
@@ -1543,7 +1759,14 @@ nervures sont dessinées en hachuré dans le développé et en marron dans la
 vue 3D. Une bille sous une nervure ne peut pas être remise au clic.`],
   n_t: ['Épaisseur de la nervure', `Largeur de la nervure en mm, mesurée
 perpendiculairement à son plan. Elle est réelle quel que soit le rayon :
-sur un dessus plat, la bande paraît plus large en angle près de l'axe.`],
+sur un dessus plat, la bande paraît plus large en angle près de l'axe.\n\n
+Début = bout de la nervure côté bas du profil (côté F1), fin = l'autre bout.
+L'épaisseur varie régulièrement le long du profil entre les deux (nervure
+en dépouille). « Épaisseur fin » vide = même épaisseur partout.`],
+  n_r: ['Rayon de la nervure', `Zone en rayon couverte par la nervure, en mm
+depuis l'axe. Sert surtout sur une zone plate (fond, dessus) : par exemple
+« De rayon 30 » = la nervure s'arrête à 30 mm de l'axe et laisse libre le
+disque central. Vide = depuis l'axe / jusqu'au bord.`],
   n_n: ['Nombre de nervures', `Nombre de nervures réparties régulièrement sur
 le tour. 4 → une tous les 90°, 6 → une tous les 60°.`],
   n_a: ['Angle de départ', `Angle de la première nervure, en degrés. Les
@@ -1764,6 +1987,80 @@ $('#ajout').onclick = () => {
   formes(); calc();
 };
 
+/* ---------- ajout rapide depuis Creo ---------- */
+const CREO = {
+  cyl:  [['D', 'Diamètre', 'mm'], ['L', 'Longueur', 'mm', 'ou aire'],
+         ['A', 'ou Aire', 'mm²', 'ou longueur']],
+  cone: [['D1', 'Diamètre 1', 'mm'], ['D2', 'Diamètre 2', 'mm'],
+         ['H', 'Hauteur', 'mm', 'ou aire'], ['A', 'ou Aire', 'mm²',
+         'ou hauteur']],
+  plan: [['Di', 'Diamètre intérieur', 'mm', '0 = disque'],
+         ['De', 'Diamètre extérieur', 'mm']],
+  sph:  [['R', 'Rayon sphérique', 'mm'], ['A', 'Aire', 'mm²'],
+         ['X', 'Centre X', 'mm'], ['Y', 'Centre Y', 'mm'],
+         ['Z', 'Centre Z', 'mm']]
+};
+const crType = () => ($('[name=cr-t]:checked') || {}).value || 'cyl';
+function crChamps() {
+  const t = crType(), sens = t !== 'plan' ? `<div class="mini"><span
+    class="lib">Sens</span><span class="in"><select data-c="sens"><option
+    value="haut">vers le haut</option><option value="bas">vers le bas</option>
+    </select></span></div>` : '';
+  $('#cr-champs').innerHTML = CREO[t].map(([k, l, u, ph]) => `<div
+    class="mini"><span class="lib"><label for="cr-${k}">${l}</label></span>
+    <span class="in"><input type="number" step="any" id="cr-${k}" data-c="${
+    k}" placeholder="${ph || ''}"><i>${u}</i></span></div>`).join('') + sens;
+  crApercu();
+}
+function crMesure() {
+  const m = {t: crType()};
+  for (const e of $$('#cr-champs [data-c]')) m[e.dataset.c] = e.value;
+  return m;
+}
+let crN = 0;
+async function crDemande() {
+  if (location.protocol === 'file:') return null;
+  try {
+    const r = await fetch('/creo', {method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({...params(), creo: crMesure()})});
+    return r.ok ? await r.json() : null;
+  } catch (e) { return null; }
+}
+async function crApercu() {
+  const n = ++crN, vide = !$$('#cr-champs input').some(e => e.value.trim());
+  const r = await crDemande();
+  if (n !== crN || !r) return;
+  $('#cr-depuis').textContent = r.depuis || '';
+  $('#cr-apercu').textContent = vide || r.err ? '' : '→ ' + r.txt;
+  $('#cr-err').textContent = vide ? '' : [r.err, ...(r.warn || [])]
+    .filter(Boolean).join('\n');
+}
+async function crAjout() {
+  const r = await crDemande();
+  if (!r) return;
+  if (r.err) { $('#cr-err').textContent = r.err; return; }
+  if (r.r0 != null) $('[name=r0]').value = r.r0;
+  SG.push({t: 'cyl', L: 20, a: 0, nr: '', ps: 8, s0: 0, n: '', inc: '',
+    cut: '', cv: '', ...r.seg});
+  formes(); calc();
+  toast('Ajouté en F' + SG.length + ' : ' + r.txt
+    + (r.warn && r.warn.length ? ' (voir l\'avertissement)' : ''));
+  for (const e of $$('#cr-champs input')) e.value = '';
+  crApercu();
+  if (r.warn && r.warn.length) $('#cr-err').textContent = r.warn.join('\n');
+  const p = $('#cr-champs input'); if (p) p.focus();
+}
+$('#creo').addEventListener('change', e => {
+  if (e.target.name === 'cr-t') { crChamps(); $('#cr-champs input').focus(); }
+  else crApercu();
+});
+$('#creo').addEventListener('input', e => { if (e.target.dataset.c) crApercu(); });
+$('#creo').addEventListener('keydown', e => {
+  if (e.key === 'Enter' && e.target.dataset.c) { e.preventDefault(); crAjout(); }
+});
+$('#cr-ajout').onclick = crAjout;
+
 /* ---------- nervures ---------- */
 function nervs() {
   $('#nervs').innerHTML = NV.length ? NV.map((g, i) => `<div class="forme"
@@ -1773,11 +2070,14 @@ function nervs() {
     type="button" data-a="x" title="Supprimer" aria-label="Supprimer N${
     i + 1}">&times;</button></span></div><div class="det"
     style="border-top:0;padding-top:0;margin-top:6px">${
-    mini(NV, i, 't', 'Épaisseur', 'mm', '', '', 'n_t')}${mini(NV, i, 'n',
+    mini(NV, i, 't', 'Épaisseur début', 'mm', '', '', 'n_t')}${mini(NV, i,
+    't2', 'Épaisseur fin', 'mm', '= début', '', 'n_t')}${mini(NV, i, 'n',
     'Nombre', '×', '', '', 'n_n')}${mini(NV, i, 'a', 'Angle de départ', '°',
-    '', '', 'n_a')}${mini(NV, i, 'j', 'Jeu', 'mm', '', '', 'n_j')}${
-    mini(NV, i, 'z1', 'De z', 'mm', 'bas', '', 'n_z')}${mini(NV, i, 'z2',
-    'À z', 'mm', 'haut', '', 'n_z')}</div></div>`).join('')
+    '', '', 'n_a')}${mini(NV, i, 'z1', 'De z', 'mm', 'bas', '', 'n_z')}${
+    mini(NV, i, 'z2', 'À z', 'mm', 'haut', '', 'n_z')}${mini(NV, i, 'r1',
+    'De rayon', 'mm', 'axe', '', 'n_r')}${mini(NV, i, 'r2', 'À rayon', 'mm',
+    'bord', '', 'n_r')}${mini(NV, i, 'j', 'Jeu', 'mm', '', '', 'n_j')
+    }</div></div>`).join('')
     : '<p class="vide-liste">Aucune nervure.</p>';
   badge();
 }
@@ -1798,45 +2098,12 @@ $('#nervs').addEventListener('click', e => {
   NV.splice(+b.closest('.forme').dataset.i, 1); nervs(); calc();
 });
 $('#ajout-nerv').onclick = () => {
-  NV.push({t: 4, n: 6, a: 0, z1: '', z2: '', j: 0}); nervs(); calc();
+  NV.push({t: 4, t2: '', n: 6, a: 0, z1: '', z2: '', r1: '', r2: '', j: 0});
+  nervs(); calc();
 };
-function listeNerv() {
+function listeNerv() {                 // [{a, pts: [[s, r, z, h]]}]
   const out = [];
-  const lim = (v, def) => {
-    if (v == null || String(v).trim() === '') return def;
-    const x = +v;
-    return Number.isFinite(x) ? x : def;
-  };
-  for (const g of NV) {
-    const t = +g.t, n = parseInt(g.n, 10);
-    if (!(t > 0 && n > 0)) continue;
-    const z1 = lim(g.z1, -1e18), z2 = lim(g.z2, 1e18);
-    for (let q = 0; q < n; q++) {
-      const a = ((((+g.a || 0) + 360 * q / n) % 360) + 360) % 360;
-      out.push({a, h: t / 2, z1: Math.min(z1, z2), z2: Math.max(z1, z2),
-        j: Math.max(+g.j || 0, 0)});
-    }
-  }
-  return out;
-}
-
-function bande(n, d) {
-  const L = LIGNES.map(L => L.b).sort((p, q) => p[3] - q[3]), out = [];
-  if (!L.length) return out;
-  const ok = z => z >= n.z1 && z <= n.z2;
-  L.forEach((b, i) => {
-    const a = L[i - 1];
-    if (a) for (const zl of [n.z1, n.z2])
-      if ((a[4] - zl) * (b[4] - zl) < 0) {
-        const f = (zl - a[4]) / (b[4] - a[4]);
-        out.push({s: a[3] + f * (b[3] - a[3]), r: a[5] + f * (b[5] - a[5]),
-                  z: zl});
-      }
-    if (ok(b[4])) out.push({s: b[3], r: b[5], z: b[4]});
-  });
-  if (out.length && ok(L[0][4])) out.unshift({...out[0], s: out[0].s - d / 2});
-  const der = out[out.length - 1];
-  if (der && ok(L[L.length - 1][4])) out.push({...der, s: der.s + d / 2});
+  for (const g of Q.nerv || []) for (const a of g.a) out.push({a, pts: g.pts});
   return out;
 }
 
@@ -1935,7 +2202,7 @@ async function calc() {
   affiche(r);
 }
 function affiche(r) {
-  Q = r; B = r.billes || []; lignes(); bilan(); dessine();
+  Q = r; B = r.billes || []; lignes(); bilan(); dessine(); crApercu();
 }
 function lignes() {
   const m = new Map();
@@ -2112,13 +2379,13 @@ function vue3d() {
     return [...proj(b[5] * Math.cos(t), b[5] * Math.sin(t), b[4] - zm), b];
   });
   for (const n of listeNerv()) {
-    const t = n.a * Math.PI / 180, L = bande(n, d).filter((p, i, T) =>
-      p.z !== (T[i - 1] || {}).z || p.r !== (T[i - 1] || {}).r);
+    const t = n.a * Math.PI / 180, L = n.pts.filter((p, i, T) =>
+      !T[i - 1] || p[1] !== T[i - 1][1] || p[2] !== T[i - 1][2]);
     for (let i = 1; i < L.length; i++) {
-      const A = proj(L[i - 1].r * Math.cos(t), L[i - 1].r * Math.sin(t),
-        L[i - 1].z - zm), C = proj(L[i].r * Math.cos(t), L[i].r *
-        Math.sin(t), L[i].z - zm);
-      items.push([A[0], A[1], (A[2] + C[2]) / 2, null, C, n.h]);
+      const [, ra, za, ha] = L[i - 1], [, rb, zb, hb] = L[i];
+      const A = proj(ra * Math.cos(t), ra * Math.sin(t), za - zm),
+            C = proj(rb * Math.cos(t), rb * Math.sin(t), zb - zm);
+      items.push([A[0], A[1], (A[2] + C[2]) / 2, null, C, (ha + hb) / 2]);
     }
   }
   items.sort((p, q) => q[2] - p[2]).forEach(([X, Y, p, b, C, h]) => {
@@ -2170,8 +2437,8 @@ function developpe() {
   const pat = hachures(x), X0 = 62, X1 = 62 + 360 * M.kx;
   x.save(); x.beginPath(); x.rect(X0, 0, X1 - X0, H - 20); x.clip();
   for (const n of listeNerv()) {
-    const pt = bande(n, d).map(p => [Math.asin(Math.min(1, n.h /
-      Math.max(p.r, 1e-9))) * 180 / Math.PI, p.s]);
+    const pt = n.pts.map(([s, r, , h]) => [Math.asin(Math.min(1, h /
+      Math.max(r, 1e-9))) * 180 / Math.PI, s]);
     if (pt.length < 2) continue;
     for (const dec of [-360, 0, 360]) {
       x.beginPath();
@@ -2291,7 +2558,7 @@ $('#quit').onclick = () => {
     'arrêté</h2><p>Relancez billes.py pour reprendre.</p></div></div>';
 };
 $('aside').addEventListener('input', e => {
-  if (e.target.closest('#v-ia')) return;
+  if (e.target.closest('#v-ia') || e.target.closest('#creo')) return;
   if (e.target.closest('#calc')) return contact();
   if (e.target.id === 'regles') badge();
   if (!e.target.closest('#formes')) planifie();
@@ -2454,7 +2721,8 @@ function appliquer(txt) {
     fait.push(`profil (${SG.length} forme${SG.length > 1 ? 's' : ''})`);
   }
   if (Array.isArray(o.nerv)) {
-    NV = o.nerv.map(g => ({t: 4, n: 1, a: 0, z1: '', z2: '', j: 0, ...g}));
+    NV = o.nerv.map(g => ({t: 4, t2: '', n: 1, a: 0, z1: '', z2: '', r1: '',
+      r2: '', j: 0, ...g}));
     fait.push(`${NV.length} groupe(s) de nervures`);
   }
   if (Array.isArray(o.man)) { man = new Set(o.man.map(String));
@@ -2488,7 +2756,7 @@ $('#ia-appliquer').onclick = () => {
 };
 
 /* la page parle-t-elle à la bonne version de billes.py ? */
-const VERSION = '3.5';
+const VERSION = '3.6';
 if (location.protocol !== 'file:') Promise.race([
   fetch('/ping').then(r => r.text()),
   new Promise(ok => setTimeout(() => ok('MUET'), 5000))])
@@ -2506,7 +2774,7 @@ if (location.protocol !== 'file:') Promise.race([
       true);
   }).catch(() => {});
 
-formes(); nervs();
+formes(); nervs(); crChamps();
 requestAnimationFrame(() => { dessine(); calc(); });
 </script>
 </body>
